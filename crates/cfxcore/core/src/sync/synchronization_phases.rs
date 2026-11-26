@@ -12,8 +12,12 @@ use crate::{
     },
     ConsensusGraph,
 };
-use cfx_internal_common::StateAvailabilityBoundary;
+use cfx_internal_common::{
+    EpochExecutionCommitment, StateAvailabilityBoundary,
+};
 use cfx_parameters::sync::CATCH_UP_EPOCH_LAG_THRESHOLD;
+use cfx_storage::{StorageEngine, StoreStatus};
+use cfx_types::H256;
 use network::NetworkContext;
 use parking_lot::RwLock;
 use std::{
@@ -301,6 +305,57 @@ impl CatchUpCheckpointPhase {
             has_state: AtomicBool::new(false),
         }
     }
+
+    /// Whether this node can go on from its own state at `epoch_to_sync`
+    /// instead of syncing that state from peers.
+    ///
+    /// An engine that keeps every committed state (`store_status` answers
+    /// `Some`) is asked directly: the block database and the engine are two
+    /// databases and can disagree. Such an engine also never imports into a
+    /// store holding more than the genesis, so finding the state missing
+    /// there is fatal; the stable checkpoint is kept from moving past the
+    /// local states while headers sync, so this should not happen. Any other
+    /// engine keeps the execution commitment as the sign that the state is
+    /// there.
+    fn has_local_state(
+        sync_handler: &SynchronizationProtocolHandler, epoch_to_sync: &H256,
+        commitment: &Option<EpochExecutionCommitment>,
+    ) -> bool {
+        let storage = &sync_handler.storage;
+        let status = storage
+            .store_status()
+            .expect("the storage engine must report the store status");
+        let status = match status {
+            None => return commitment.is_some(),
+            Some(status) => status,
+        };
+        let in_engine = storage
+            .usable_as_base(epoch_to_sync)
+            .expect("the storage engine must answer whether a state exists");
+        if in_engine {
+            if commitment.is_none() {
+                warn!(
+                    "CatchUpCheckpointPhase: state for epoch {:?} is in the \
+                     storage engine but its execution commitment is not in \
+                     the block database",
+                    epoch_to_sync
+                );
+            }
+            return true;
+        }
+        match status {
+            StoreStatus::Empty | StoreStatus::GenesisOnly => false,
+            StoreStatus::Other => panic!(
+                "CatchUpCheckpointPhase: the state for checkpoint epoch {:?} \
+                 is not in the storage engine, and the store already holds \
+                 states beyond the genesis, so it can neither replay from its \
+                 own states nor import the checkpoint state. The local state \
+                 is behind the checkpoint, e.g. lost in a storage recovery; \
+                 remove the data directory to sync from scratch.",
+                epoch_to_sync
+            ),
+        }
+    }
 }
 
 impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
@@ -352,12 +407,12 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
 
         // FIXME: what happens if the snapshot before epoch_to_sync is
         // corrupted?
-        if let Some(commitment) = sync_handler
+        let commitment = sync_handler
             .graph
             .data_man
-            .load_epoch_execution_commitment_from_db(&epoch_to_sync)
-        {
-            info!("CatchUpCheckpointPhase: commitment for epoch {:?} exists, skip state sync. \
+            .load_epoch_execution_commitment_from_db(&epoch_to_sync);
+        if Self::has_local_state(sync_handler, &epoch_to_sync, &commitment) {
+            info!("CatchUpCheckpointPhase: state for epoch {:?} exists, skip state sync. \
                 commitment={:?}", epoch_to_sync, commitment);
             self.has_state.store(true, AtomicOrdering::SeqCst);
 

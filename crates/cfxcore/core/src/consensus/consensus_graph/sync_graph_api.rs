@@ -1,6 +1,7 @@
 pub use crate::consensus::consensus_inner::ConsensusGraphInner;
 
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
+use cfx_storage::StoreStatus;
 use cfx_types::{H256, U256};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::EpochId;
@@ -137,11 +138,26 @@ impl ConsensusGraph {
             }
         }
         if let Some(gap) = self.config.sync_state_epoch_gap {
-            if self.best_epoch_number() + gap < peer_median_epoch {
+            if self.best_epoch_number() + gap < peer_median_epoch
+                && !self.replays_from_local_state()
+            {
                 return false;
             }
         }
         true
+    }
+
+    /// Whether this node will replay from its own states rather than import
+    /// a checkpoint state. Such a node keeps the stable checkpoint at its
+    /// local states while headers sync (`should_move_stable_height`), so the
+    /// old eras stay in the graph; waiting for the headers to come close to
+    /// the peers would only pile them up, and the checkpoint the wait is
+    /// meant to pick is already fixed.
+    fn replays_from_local_state(&self) -> bool {
+        self.storage
+            .store_status()
+            .expect("the storage engine must report the store status")
+            == Some(StoreStatus::Other)
     }
 
     // FIXME store this in BlockDataManager

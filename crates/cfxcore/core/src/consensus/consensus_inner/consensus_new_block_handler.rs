@@ -21,7 +21,9 @@ use crate::{
     NodeType, Notifications, SharedTransactionPool,
 };
 use cfx_parameters::{consensus::*, consensus_internal::*};
-use cfx_storage::{ConsensusRecoveryView, StateConfirmedView, StorageEngine};
+use cfx_storage::{
+    ConsensusRecoveryView, StateConfirmedView, StorageEngine, StoreStatus,
+};
 use cfx_types::H256;
 use hibitset::{BitSet, BitSetLike, DrainableBitSet};
 use parking_lot::Mutex;
@@ -803,6 +805,57 @@ impl ConsensusNewBlockHandler {
     }
 
     fn should_move_stable_height(
+        &self, inner: &mut ConsensusGraphInner,
+    ) -> u64 {
+        let new_stable_height = self.stable_height_by_consensus(inner);
+        if new_stable_height != inner.cur_era_stable_height
+            && inner.header_only
+            && !self.local_state_reaches(inner, new_stable_height)
+        {
+            return inner.cur_era_stable_height;
+        }
+        new_stable_height
+    }
+
+    /// Whether, while only headers are being synced, the stable checkpoint
+    /// may move to `height` as far as the local states are concerned.
+    ///
+    /// Moving the stable checkpoint moves the era genesis behind it, and the
+    /// blocks below the era genesis leave the consensus graph. A store that
+    /// keeps every committed state and holds more than the genesis replays
+    /// from its own states instead of importing a checkpoint state, and the
+    /// replay runs along the pivot chain in the graph, so the stable
+    /// checkpoint must stay where this node has the state. Any other store
+    /// syncs the checkpoint state when it is missing, so the stable
+    /// checkpoint moves freely.
+    fn local_state_reaches(
+        &self, inner: &ConsensusGraphInner, height: u64,
+    ) -> bool {
+        let status = self
+            .storage
+            .store_status()
+            .expect("the storage engine must report the store status");
+        if status != Some(StoreStatus::Other) {
+            return true;
+        }
+        let hash = inner.arena[inner.get_pivot_block_arena_index(height)].hash;
+        let reaches = self
+            .storage
+            .usable_as_base(&hash)
+            .expect("the storage engine must answer whether a state exists");
+        if !reaches {
+            debug!(
+                "keep the stable checkpoint at height {}: no local state at \
+                 height {} ({:?})",
+                inner.cur_era_stable_height, height, hash
+            );
+        }
+        reaches
+    }
+
+    /// The height the stable checkpoint moves to by the consensus rules
+    /// alone.
+    fn stable_height_by_consensus(
         &self, inner: &mut ConsensusGraphInner,
     ) -> u64 {
         if let Some(sync_state_starting_epoch) =
