@@ -17,7 +17,7 @@ use crate::{
     state::{Changeset, CommitMeta, StorageView},
     state_manager::{
         ConsensusRecoveryView, OpenOptions, RecoveryPlan, StateConfirmedView,
-        StorageEngine, StorageVersion,
+        StorageEngine, StorageVersion, StoreStatus,
     },
     MptKeyValue, StorageConfiguration,
 };
@@ -258,6 +258,21 @@ impl StorageEngine for LvmtStorageEngine {
             .open_state_at_epoch(epoch_to_s2(base))
             .map_err(backend_to_storage_err)?
             .is_some())
+    }
+
+    /// LVMT keeps every committed state, so whether a store holds more than
+    /// the genesis decides the catch-up path: such a store always replays
+    /// from what it holds.
+    fn store_status(&self) -> Result<Option<StoreStatus>> {
+        let shape =
+            self.manager.store_shape().map_err(backend_to_storage_err)?;
+        Ok(Some(match shape {
+            storage2::StoreShape::Empty => StoreStatus::Empty,
+            // The root of a store without history is the first commit, which
+            // the client always makes for the genesis.
+            storage2::StoreShape::SinglePendingRoot => StoreStatus::GenesisOnly,
+            storage2::StoreShape::Other => StoreStatus::Other,
+        }))
     }
 
     /// LVMT does not rebuild snapshots, so the engine never pulls the replay

@@ -1423,6 +1423,10 @@ impl StorageEngine for StateManager {
     fn notify_state_confirmed(&self, view: &dyn StateConfirmedView) -> u64 {
         StateManager::notify_state_confirmed(self, view)
     }
+
+    /// Old states are reclaimed here, so a missing checkpoint state is the
+    /// normal case and consensus keeps syncing it from peers.
+    fn store_status(&self) -> Result<Option<StoreStatus>> { Ok(None) }
 }
 
 lazy_static! {

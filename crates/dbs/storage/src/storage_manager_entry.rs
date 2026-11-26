@@ -29,7 +29,7 @@ use crate::{
     state::{Changeset, CommitMeta, StorageView},
     state_manager::{
         ConsensusRecoveryView, OpenOptions, RecoveryPlan, StateConfirmedView,
-        StorageEngine, StorageVersion,
+        StorageEngine, StorageVersion, StoreStatus,
     },
     StorageConfiguration,
 };
@@ -247,6 +247,10 @@ impl StorageEngine for StorageManager {
 
     fn notify_state_confirmed(&self, view: &dyn StateConfirmedView) -> u64 {
         self.engine.notify_state_confirmed(view)
+    }
+
+    fn store_status(&self) -> Result<Option<StoreStatus>> {
+        self.engine.store_status()
     }
 }
 

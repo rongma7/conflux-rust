@@ -77,6 +77,30 @@ pub trait StorageEngine: Send + Sync {
     /// way is logged rather than returned; the next confirmation retries
     /// the round.
     fn notify_state_confirmed(&self, view: &dyn StateConfirmedView) -> u64;
+
+    /// What the persisted state looks like, for the catch-up decisions that
+    /// depend on it: whether a missing checkpoint state is imported from a
+    /// peer or reported as an error, whether the stable checkpoint may move
+    /// past the states this node holds, and whether header sync has to get
+    /// close to the peers before it ends. `Ok(None)` means the engine does
+    /// not take part in those decisions and consensus keeps its own rules,
+    /// which is what an engine that reclaims old states needs: there a
+    /// missing checkpoint state is the normal case and is always synced.
+    fn store_status(&self) -> Result<Option<StoreStatus>>;
+}
+
+/// The shape of the persisted state, as `StorageEngine::store_status`
+/// reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreStatus {
+    /// Nothing has been committed.
+    Empty,
+    /// Only the genesis state has been committed. A checkpoint state can
+    /// still be imported here, since the import drops the genesis state.
+    GenesisOnly,
+    /// States beyond the genesis are present. A checkpoint state is never
+    /// imported into such a store: the node replays from what it holds.
+    Other,
 }
 
 /// The chain facts the engine reads while it reclaims what a state

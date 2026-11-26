@@ -15,7 +15,7 @@ use cfx_internal_common::StateRootWithAuxInfo;
 use cfx_storage::{
     Changeset, CommitMeta, ConsensusRecoveryView, Error, MptKeyValue,
     OpenOptions, RecoveryPlan, Result, StateConfirmedView, StorageEngine,
-    StorageVersion, StorageView,
+    StorageVersion, StorageView, StoreStatus,
 };
 use cfx_types::H256;
 use parking_lot::RwLock;
@@ -155,6 +155,9 @@ impl StorageEngine for InmemoryManager {
     fn notify_state_confirmed(&self, _view: &dyn StateConfirmedView) -> u64 {
         0
     }
+
+    /// Only unit tests run on this engine; they keep consensus's own rules.
+    fn store_status(&self) -> Result<Option<StoreStatus>> { Ok(None) }
 }
 
 /// A read handle on one version, holding its own copy of the map.

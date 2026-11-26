@@ -332,6 +332,17 @@ impl LvmtMaintenance {
     }
 }
 
+/// The shape of the store, as far as the host's catch-up cares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreShape {
+    /// No commit at all.
+    Empty,
+    /// No historical commit, and a single pending commit that is the root.
+    SinglePendingRoot,
+    /// Anything else.
+    Other,
+}
+
 pub struct LvmtStateManager {
     backend: Arc<RwLock<Backend>>,
 }
@@ -346,6 +357,26 @@ impl LvmtStateManager {
         Ok(Arc::new(Self {
             backend: Arc::new(RwLock::new(lvmt_storage)),
         }))
+    }
+
+    /// The shape of the store. The pending root sits right above the
+    /// historical tip, so a root above height 0 means the historical part
+    /// holds commits.
+    ///
+    /// Takes the write lock: the pending commit list is only reachable
+    /// through the manager view.
+    pub fn store_shape(&self) -> Result<StoreShape> {
+        let mut guard = self.backend.write();
+        let manager = guard.as_manager().map_err(backend_err)?;
+        let key_value_store = manager.get_key_value_store();
+        if key_value_store.get_height_of_root() > 0 {
+            return Ok(StoreShape::Other);
+        }
+        Ok(match key_value_store.pending_commit_ids().len() {
+            0 => StoreShape::Empty,
+            1 => StoreShape::SinglePendingRoot,
+            _ => StoreShape::Other,
+        })
     }
 
     /// Opens a read-only state at the given committed epoch. Returns `None`

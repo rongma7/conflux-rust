@@ -228,7 +228,7 @@ pub use self::{
     state::{Changeset, CommitMeta, StorageView},
     state_manager::{
         ConsensusRecoveryView, OpenOptions, RecoveryPlan, StateConfirmedView,
-        StorageEngine, StorageVersion,
+        StorageEngine, StorageVersion, StoreStatus,
     },
 };
 // Construction configuration:
