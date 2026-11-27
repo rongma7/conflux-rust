@@ -82,11 +82,11 @@ pub struct LvmtStorageEngine {
     /// commit. See `工作总结/T3-step2-lvmt-alignment-draft-2026-11-24.md`
     /// §3 direction A.
     pending_retention_commits: u64,
-    /// The snapshots served to peers, most recently used last. A snapshot
-    /// depends on the commit and on the receiver's base, so both are the
-    /// key; preparing one reads every item of the commit, so the last few
-    /// are kept.
-    exports: Mutex<Vec<(ExportKey, Arc<LvmtExport>)>>,
+    /// The snapshots served to peers. A snapshot depends on the commit and
+    /// on the receiver's base, so both are the key; preparing one reads
+    /// every item of the commit (or of what changed above the base), so it
+    /// is done on a thread of its own and the last few are kept.
+    exports: Arc<Mutex<ExportCache>>,
     /// The genesis hash, and the genesis root computed by
     /// `preview_genesis_root` at startup. After an import or a GC the
     /// genesis state may no longer be readable; its root is still needed.
@@ -103,6 +103,19 @@ type ExportKey = (EpochId, Option<(EpochId, u64)>, usize);
 
 /// The number of snapshots kept prepared for serving.
 const MAX_KEPT_EXPORTS: usize = 4;
+
+/// The number of snapshots prepared at the same time.
+const MAX_CONCURRENT_EXPORT_PREPARATIONS: usize = 2;
+
+#[derive(Default)]
+struct ExportCache {
+    /// Most recently used last.
+    ready: Vec<(ExportKey, Arc<LvmtExport>)>,
+    preparing: Vec<ExportKey>,
+    /// Bumped when the history is truncated: a preparation started before
+    /// is not kept.
+    generation: u64,
+}
 
 /// The scalars of an LVMT snapshot manifest, and the ids of its chunks.
 #[derive(Clone, Debug)]
@@ -205,42 +218,78 @@ impl LvmtStorageEngine {
     }
 
     /// The snapshot of `commit` for a receiver whose historical tip is
-    /// `base`, prepared on first use and kept for the next requests.
-    pub fn snapshot_export(
+    /// `base`, if it is prepared. Otherwise starts preparing it on a thread of
+    /// its own, unless that is under way or too many are, and returns `None`:
+    /// the receiver asks again after its request times out. Preparing reads
+    /// every item of the commit (or of what changed above the base), which
+    /// is too long for the network thread that serves the request.
+    pub fn prepared_snapshot_export(
         &self, commit: &EpochId, base: Option<(EpochId, u64)>,
         max_chunk_bytes: usize,
-    ) -> Result<Arc<LvmtExport>> {
+    ) -> Option<Arc<LvmtExport>> {
         let key = (*commit, base, max_chunk_bytes);
-        {
-            let mut exports = self.exports.lock();
-            if let Some(i) = exports.iter().position(|(k, _)| *k == key) {
-                let entry = exports.remove(i);
+        let generation = {
+            let mut cache = self.exports.lock();
+            if let Some(i) = cache.ready.iter().position(|(k, _)| *k == key) {
+                let entry = cache.ready.remove(i);
                 let export = entry.1.clone();
-                exports.push(entry);
-                return Ok(export);
+                cache.ready.push(entry);
+                return Some(export);
             }
-        }
-        // Prepared without the lock held: it reads every item of the commit
-        // (or of what changed above the base).
+            if cache.preparing.contains(&key)
+                || cache.preparing.len() >= MAX_CONCURRENT_EXPORT_PREPARATIONS
+            {
+                return None;
+            }
+            cache.preparing.push(key);
+            cache.generation
+        };
         info!(
             "LVMT: preparing the snapshot of {:?} for base {:?}",
             commit, base
         );
-        let export = Arc::new(LvmtExport(
-            self.manager
-                .prepare_snapshot(
-                    epoch_to_s2(commit),
-                    base.map(|(c, h)| (epoch_to_s2(&c), h)),
-                    max_chunk_bytes,
-                )
-                .map_err(backend_to_storage_err)?,
-        ));
-        let mut exports = self.exports.lock();
-        if exports.len() >= MAX_KEPT_EXPORTS {
-            exports.remove(0);
+        let manager = self.manager.clone();
+        let exports = self.exports.clone();
+        let spawned = std::thread::Builder::new()
+            .name("LVMT snapshot export".into())
+            .spawn(move || {
+                let prepared = manager.prepare_snapshot(
+                    epoch_to_s2(&key.0),
+                    key.1.map(|(c, h)| (epoch_to_s2(&c), h)),
+                    key.2,
+                );
+                let mut cache = exports.lock();
+                cache.preparing.retain(|k| *k != key);
+                match prepared {
+                    Ok(export) if cache.generation == generation => {
+                        info!(
+                            "LVMT: the snapshot of {:?} for base {:?} is ready",
+                            key.0, key.1
+                        );
+                        if cache.ready.len() >= MAX_KEPT_EXPORTS {
+                            cache.ready.remove(0);
+                        }
+                        cache.ready.push((key, Arc::new(LvmtExport(export))));
+                    }
+                    Ok(_) => debug!(
+                        "LVMT: the history was truncated while the snapshot \
+                         of {:?} was prepared, not kept",
+                        key.0
+                    ),
+                    Err(e) => debug!(
+                        "LVMT: cannot prepare the snapshot of {:?} for base \
+                         {:?}: {}",
+                        key.0,
+                        key.1,
+                        backend_to_storage_err(e)
+                    ),
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("LVMT: cannot start preparing a snapshot: {}", e);
+            self.exports.lock().preparing.retain(|k| *k != key);
         }
-        exports.push((key, export.clone()));
-        Ok(export)
+        None
     }
 
     /// Starts importing the snapshot of an encoded manifest on top of the
@@ -265,7 +314,11 @@ impl LvmtStorageEngine {
     /// it. The state at `height` must be readable.
     pub fn truncate_history(&self, height: u64) -> Result<()> {
         info!("LVMT: truncating the history to height {}", height);
-        self.exports.lock().clear();
+        {
+            let mut cache = self.exports.lock();
+            cache.ready.clear();
+            cache.generation += 1;
+        }
         self.manager
             .truncate_history(height)
             .map_err(backend_to_storage_err)
@@ -314,7 +367,7 @@ impl LvmtStorageEngine {
             maintenance_lock: Mutex::new(()),
             proof_rpc_pool,
             pending_retention_commits,
-            exports: Mutex::new(Vec::new()),
+            exports: Default::default(),
             genesis: Mutex::new((None, None)),
             keep_full_history,
         })

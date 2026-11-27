@@ -115,7 +115,23 @@ fn supports_candidate(
                 return false;
             }
             match storage.usable_as_base(snapshot_epoch_id) {
-                Ok(true) => true,
+                Ok(true) => {
+                    // Start preparing the snapshot, so that it is likely
+                    // ready when the manifest is asked for.
+                    if let (
+                        Some(engine),
+                        SnapshotSyncCandidate::LvmtSync { base, .. },
+                    ) = (storage.as_lvmt(), candidate)
+                    {
+                        engine.prepared_snapshot_export(
+                            snapshot_epoch_id,
+                            *base,
+                            ctx.manager.protocol_config.chunk_size_byte
+                                as usize,
+                        );
+                    }
+                    true
+                }
                 Ok(false) => {
                     debug!(
                         "Requested LVMT state not on this node: {:?}",

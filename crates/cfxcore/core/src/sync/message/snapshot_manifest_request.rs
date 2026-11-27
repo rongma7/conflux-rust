@@ -50,9 +50,17 @@ impl Handleable for SnapshotManifestRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
         // TODO Handle the case where we cannot serve the snapshot
         let loaded = match &self.snapshot_to_sync {
-            SnapshotSyncCandidate::LvmtSync { .. } => self
-                .load_lvmt_manifest(ctx)
-                .map(|m| (SnapshotManifest::Lvmt(m), Default::default())),
+            SnapshotSyncCandidate::LvmtSync { .. } => {
+                match self.load_lvmt_manifest(ctx) {
+                    Some(m) => {
+                        Some((SnapshotManifest::Lvmt(m), Default::default()))
+                    }
+                    // Not prepared yet, or cannot be: no answer, so that the
+                    // receiver asks again after its request times out rather
+                    // than take the empty answer for a bad one.
+                    None => return Ok(()),
+                }
+            }
             SnapshotSyncCandidate::FullSync { .. }
                 if ctx.manager.storage.is_lvmt() =>
             {
@@ -129,7 +137,8 @@ impl SnapshotManifestRequest {
     }
 
     /// The encoded LVMT manifest of the requested snapshot, for the base the
-    /// receiver named. `None` if this node cannot serve it.
+    /// receiver named. `None` if it is not prepared yet (preparing starts
+    /// then) or this node cannot serve it.
     fn load_lvmt_manifest(&self, ctx: &Context) -> Option<Vec<u8>> {
         let (snapshot_epoch_id, base) = match &self.snapshot_to_sync {
             SnapshotSyncCandidate::LvmtSync {
@@ -140,20 +149,11 @@ impl SnapshotManifestRequest {
             _ => return None,
         };
         let engine = ctx.manager.storage.as_lvmt()?;
-        let export = match engine.snapshot_export(
+        let export = engine.prepared_snapshot_export(
             snapshot_epoch_id,
             base,
             ctx.manager.protocol_config.chunk_size_byte as usize,
-        ) {
-            Ok(export) => export,
-            Err(e) => {
-                debug!(
-                    "cannot serve the LVMT snapshot {:?}: {}",
-                    self.snapshot_to_sync, e
-                );
-                return None;
-            }
-        };
+        )?;
         match export.manifest_bytes(LVMT_MAX_MANIFEST_BYTES) {
             Ok(bytes) => Some(bytes),
             Err(e) => {

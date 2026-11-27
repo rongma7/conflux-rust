@@ -76,9 +76,13 @@ impl Handleable for SnapshotChunkRequest {
             (
                 SnapshotSyncCandidate::LvmtSync { .. },
                 SnapshotChunkId::Lvmt(chunk_id),
-            ) => SnapshotChunk::Lvmt(
-                self.load_lvmt_chunk(ctx, chunk_id).unwrap_or_default(),
-            ),
+            ) => match self.load_lvmt_chunk(ctx, chunk_id) {
+                Some(chunk) => SnapshotChunk::Lvmt(chunk),
+                // Not prepared yet (preparing starts then), or cannot be: no
+                // answer, the receiver asks again after its request times
+                // out.
+                None => return Ok(()),
+            },
             _ => {
                 debug!(
                     "cannot serve chunk {:?} of {:?}",
@@ -96,7 +100,8 @@ impl Handleable for SnapshotChunkRequest {
 }
 
 impl SnapshotChunkRequest {
-    /// The encoded LVMT chunk, or `None` if this node cannot serve it.
+    /// The encoded LVMT chunk, or `None` if its snapshot is not prepared yet
+    /// (preparing starts then) or this node cannot serve it.
     fn load_lvmt_chunk(
         &self, ctx: &Context, chunk_id: &[u8],
     ) -> Option<Vec<u8>> {
@@ -109,16 +114,12 @@ impl SnapshotChunkRequest {
             _ => return None,
         };
         let engine = ctx.manager.storage.as_lvmt()?;
-        let loaded = engine
-            .snapshot_export(
-                snapshot_epoch_id,
-                base,
-                ctx.manager.protocol_config.chunk_size_byte as usize,
-            )
-            .and_then(|export| {
-                export.load_chunk(chunk_id, LVMT_MAX_CHUNK_BYTES)
-            });
-        match loaded {
+        let export = engine.prepared_snapshot_export(
+            snapshot_epoch_id,
+            base,
+            ctx.manager.protocol_config.chunk_size_byte as usize,
+        )?;
+        match export.load_chunk(chunk_id, LVMT_MAX_CHUNK_BYTES) {
             Ok(bytes) => Some(bytes),
             Err(e) => {
                 debug!(
