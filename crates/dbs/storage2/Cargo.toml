@@ -11,7 +11,7 @@ edition = "2021"
 # project uses ethereum-types 0.16, and the storage crate on the other side
 # does the [u8; 32] hop when it calls into us.
 [dependencies]
-cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "c2dadf6" }
+cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "8e74023" }
 # Pinned to the version cfx-storage2 uses, so the H256 we hand its API is the
 # same H256 it returns. The upper storage crate handles its own H256 at a
 # different version and only crosses with [u8; 32].
