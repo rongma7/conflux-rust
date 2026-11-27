@@ -388,6 +388,38 @@ fn lvmt_root(single_hash: storage2::H256) -> StateRoot {
     StateRoot::genesis(&s2_to_merkle(single_hash))
 }
 
+impl LvmtStorageEngine {
+    /// Raises the lowest readable height of the historical part to the
+    /// stable checkpoint minus an era, where the MPT engine keeps its era
+    /// genesis, and returns the floor applied. The engine lowers it to the
+    /// historical tip and below every snapshot being served. A floor not
+    /// above the current one costs nothing, so the stable checkpoint, which
+    /// moves an era at a time, is what triggers the work.
+    fn collect_history(&self, view: &dyn StateConfirmedView) -> u64 {
+        let floor = view
+            .stable_checkpoint_height()
+            .saturating_sub(view.era_epoch_count());
+        let started = std::time::Instant::now();
+        match self.manager.gc_history(floor) {
+            Ok(applied) => {
+                if started.elapsed() > std::time::Duration::from_millis(100) {
+                    info!(
+                        "LVMT historical GC to height {} (asked {}) took {:?}",
+                        applied,
+                        floor,
+                        started.elapsed()
+                    );
+                }
+                applied
+            }
+            Err(e) => {
+                warn!("LVMT historical GC to height {} failed: {:?}", floor, e);
+                self.manager.history_floor().unwrap_or(0)
+            }
+        }
+    }
+}
+
 impl StorageEngine for LvmtStorageEngine {
     fn open_state(
         self: Arc<Self>, version: StorageVersion, _opts: OpenOptions,
@@ -503,6 +535,9 @@ impl StorageEngine for LvmtStorageEngine {
         // storage locks when it enters here.
         let _guard = self.maintenance_lock.lock();
         let confirmed_height = view.confirmed_height();
+        // The lowest readable height, raised first: it does not depend on
+        // the pending part, and every return below reports it.
+        let floor = self.collect_history(view);
 
         // The pending part has to cover `(target_height, pivot_tip]`:
         // consensus can still reorg there, mining's blame / deferred-state
@@ -525,7 +560,7 @@ impl StorageEngine for LvmtStorageEngine {
                  retention window {} (target {}), skipping maintenance",
                 confirmed_height, self.pending_retention_commits, target_height,
             );
-            return 0;
+            return floor;
         }
         // After an import (or a truncation) the pending part starts right
         // above the historical tip, which can be above the target for a
@@ -537,7 +572,7 @@ impl StorageEngine for LvmtStorageEngine {
                      historical tip {}, skipping maintenance",
                     target_height, tip_height
                 );
-                return 0;
+                return floor;
             }
             Ok(_) => {}
             Err(e) => {
@@ -546,7 +581,7 @@ impl StorageEngine for LvmtStorageEngine {
                      lookup failed: {:?}; maintenance failed",
                     confirmed_height, target_height, e
                 );
-                return 0;
+                return floor;
             }
         }
         let pivot_hash = match view.pivot_hash_at_height(target_height) {
@@ -556,7 +591,7 @@ impl StorageEngine for LvmtStorageEngine {
                     "LVMT notify_state_confirmed({}, target {}): pivot lookup failed: {}; maintenance failed",
                     confirmed_height, target_height, msg
                 );
-                return 0;
+                return floor;
             }
         };
         let pivot_s2 = epoch_to_s2(&pivot_hash);
@@ -568,7 +603,7 @@ impl StorageEngine for LvmtStorageEngine {
                     "LVMT notify_state_confirmed({}, target {}): make_pivot failed: {:?}; maintenance failed",
                     confirmed_height, target_height, e
                 );
-                return 0;
+                return floor;
             }
         };
         let adjust_pending_root = match self
@@ -581,13 +616,30 @@ impl StorageEngine for LvmtStorageEngine {
                     "LVMT notify_state_confirmed({}, target {}): is_newer_than_pending_root failed: {:?}; maintenance failed",
                     confirmed_height, target_height, e
                 );
-                return 0;
+                return floor;
             }
         };
 
         if non_pivot_removed || adjust_pending_root {
             let migrate = if adjust_pending_root {
-                Some((target_height, pivot_s2))
+                // The engine finds the new root as the ancestor of the
+                // given commit at `target_height`, walking up from that
+                // commit's parent: the commit must be strictly above the
+                // target, so the confirmed pivot block is given rather than
+                // the one at the target itself, which is never found.
+                let confirmed_hash =
+                    match view.pivot_hash_at_height(confirmed_height) {
+                        Ok(hash) => hash,
+                        Err(msg) => {
+                            warn!(
+                                "LVMT notify_state_confirmed({}, target {}): \
+                                 pivot lookup failed: {}; maintenance failed",
+                                confirmed_height, target_height, msg
+                            );
+                            return floor;
+                        }
+                    };
+                Some((target_height, epoch_to_s2(&confirmed_hash)))
             } else {
                 None
             };
@@ -598,17 +650,14 @@ impl StorageEngine for LvmtStorageEngine {
                         "LVMT notify_state_confirmed({}, target {}): maintenance_deferred failed: {:?}; maintenance failed",
                         confirmed_height, target_height, e
                     );
-                    return 0;
+                    return floor;
                 }
             }
         }
 
-        // "RPC lowest readable state height." Advancing this needs a
-        // historical GC path cfx-storage2 does not yet expose, so stay at
-        // 0 (archive behaviour): everything in historical is readable and
-        // nothing is reclaimed on disk. When the GC API lands, return the
-        // floor it reports.
-        let first_available_state_height = 0u64;
+        // "RPC lowest readable state height": the floor of the historical
+        // GC above.
+        let first_available_state_height = floor;
         info!(
             "LVMT notify_state_confirmed: confirmed_height {} target {} \
              pending_new_root_height {} first_available_state_height {}",
