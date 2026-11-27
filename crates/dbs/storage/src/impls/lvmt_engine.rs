@@ -91,6 +91,10 @@ pub struct LvmtStorageEngine {
     /// `preview_genesis_root` at startup. After an import or a GC the
     /// genesis state may no longer be readable; its root is still needed.
     genesis: Mutex<(Option<EpochId>, Option<StateRoot>)>,
+    /// Keep every historical state: `enable_single_mpt_storage`, which the
+    /// configuration only lets an archive node turn on, keeps the full state
+    /// history under the MPT engine.
+    keep_full_history: bool,
 }
 
 /// A snapshot served to peers: the commit, the receiver's base and the chunk
@@ -299,6 +303,12 @@ impl LvmtStorageEngine {
             conf.additional_maintained_snapshot_count,
             conf.consensus_param.snapshot_epoch_count,
         );
+        let keep_full_history = conf.enable_single_mpt_storage;
+        if keep_full_history {
+            info!(
+                "LVMT keeps the full state history (enable_single_mpt_storage)"
+            );
+        }
         Ok(Self {
             manager,
             maintenance_lock: Mutex::new(()),
@@ -306,6 +316,7 @@ impl LvmtStorageEngine {
             pending_retention_commits,
             exports: Mutex::new(Vec::new()),
             genesis: Mutex::new((None, None)),
+            keep_full_history,
         })
     }
 
@@ -394,8 +405,12 @@ impl LvmtStorageEngine {
     /// genesis, and returns the floor applied. The engine lowers it to the
     /// historical tip and below every snapshot being served. A floor not
     /// above the current one costs nothing, so the stable checkpoint, which
-    /// moves an era at a time, is what triggers the work.
+    /// moves an era at a time, is what triggers the work. Nothing is collected
+    /// when the full history is kept.
     fn collect_history(&self, view: &dyn StateConfirmedView) -> u64 {
+        if self.keep_full_history {
+            return 0;
+        }
         let floor = view
             .stable_checkpoint_height()
             .saturating_sub(view.era_epoch_count());
@@ -623,10 +638,11 @@ impl StorageEngine for LvmtStorageEngine {
         if non_pivot_removed || adjust_pending_root {
             let migrate = if adjust_pending_root {
                 // The engine finds the new root as the ancestor of the
-                // given commit at `target_height`, walking up from that
-                // commit's parent: the commit must be strictly above the
-                // target, so the confirmed pivot block is given rather than
-                // the one at the target itself, which is never found.
+                // given commit at `target_height`. Up to cfx-storage2
+                // `c2dadf6` the search starts at the commit's parent, so a
+                // commit at the target itself is never found (fixed later
+                // upstream); the confirmed pivot block, strictly above the
+                // target, is found either way.
                 let confirmed_hash =
                     match view.pivot_hash_at_height(confirmed_height) {
                         Ok(hash) => hash,
