@@ -2,7 +2,10 @@ pub use crate::consensus::consensus_inner::ConsensusGraphInner;
 
 use crate::consensus::consensus_inner::CatchUpChoice;
 
-use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
+use cfx_parameters::{
+    consensus_internal::REWARD_EPOCH_COUNT, sync::CATCH_UP_EPOCH_LAG_THRESHOLD,
+};
+use cfx_storage::StoreStatus;
 use cfx_types::{H256, U256};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::EpochId;
@@ -145,8 +148,29 @@ impl ConsensusGraph {
             {
                 return false;
             }
+        } else if self.best_epoch_number() + CATCH_UP_EPOCH_LAG_THRESHOLD
+            < peer_median_epoch
+            && self.has_yet_to_choose()
+        {
+            return false;
         }
         true
+    }
+
+    /// Whether this node holds local states beyond the genesis and has not
+    /// chosen yet between replaying from them and importing a checkpoint
+    /// state (`should_move_stable_height`). The choice is made while headers
+    /// sync, as the stable checkpoint moves towards the peers, so such a node
+    /// waits for the headers even without `sync_state_epoch_gap` (an archive
+    /// node): leaving early, it would replay without knowing whether the
+    /// peers still have the block bodies after its local states.
+    fn has_yet_to_choose(&self) -> bool {
+        self.inner.read().catch_up_choice.is_none()
+            && self
+                .storage
+                .store_status()
+                .expect("the storage engine must report the store status")
+                == Some(StoreStatus::Other)
     }
 
     /// Whether this node replays from its own states rather than import a

@@ -132,14 +132,9 @@ class RestartAcrossEraTest(ConfluxTestFramework):
         if USE_LVMT:
             for i in (ARCHIVE, DEFAULT_TYPE):
                 log_text = self._read_log(i, offsets[i])
-                # An archive node has no sync_state_epoch_gap and may leave
-                # the header phase before the headers arrive, then catch up
-                # in the normal phase without having to choose.
-                if i == DEFAULT_TYPE:
-                    assert REPLAY_CHOICE_MARKER in log_text, \
-                        "node {} did not have to choose: its stable " \
-                        "checkpoint did not move past its local " \
-                        "states".format(i)
+                assert REPLAY_CHOICE_MARKER in log_text, \
+                    "node {} did not have to choose: its stable checkpoint " \
+                    "did not move past its local states".format(i)
                 assert SKIP_STATE_SYNC_MARKER in log_text, \
                     "node {} did not replay from its own state".format(i)
                 for marker in STATE_SYNC_MARKERS:
