@@ -844,8 +844,13 @@ impl SynchronizationProtocolHandler {
         // We use median here instead of max, so w.h.p. we won't request all
         // epoch sets from malicious peer.
         // See https://github.com/Conflux-Chain/conflux-rust/issues/1466.
-        let median_peer_epoch =
-            self.syn.median_epoch_from_normal_peers().unwrap_or(0);
+        let median_peer_epoch = self.syn.median_epoch_from_normal_peers();
+        if let Some(epoch) = median_peer_epoch {
+            // Known before the requested headers arrive, so that the choice
+            // between replaying and importing does not have to wait for it.
+            self.graph.consensus.note_peer_epoch_for_catch_up(epoch);
+        }
+        let median_peer_epoch = median_peer_epoch.unwrap_or(0);
         let my_best_epoch = self.graph.consensus.best_epoch_number();
         let (
             mut latest_requested_epoch,

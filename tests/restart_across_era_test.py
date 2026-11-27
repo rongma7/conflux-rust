@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""A node that was down while the chain moved several eras ahead restarts with
-its old data directory and catches up.
+"""A node that was down while the chain moved past its local states restarts
+with its old data directory and catches up.
 
-Under the LVMT backend such a node replays from its own states: a store that
-holds more than the genesis is never imported into, so the stable checkpoint
-must stay where the node has the state while headers sync, and the checkpoint
-phase must find that state in the storage engine. Before this was in place the
-restarted node asked a peer for a checkpoint snapshot, which LVMT cannot
-serve.
+Under the LVMT backend a node whose local state L is at least M - 2 *
+era_epoch_count, with M the latest epoch of the peers, replays from its own
+states: the stable checkpoint stays where the node has the state while headers
+sync, and the checkpoint phase finds that state in the storage engine. Above
+that bound every peer still keeps the block bodies the replay needs, so the
+miner here is a node of the default type, which drops the bodies of old eras.
 
-Covered for an archive node and for a node of the default type (the full
-node's catch-up rules), both started before the chain left the genesis era.
+Covered for an archive node and for a node of the default type.
 """
 import os
 import sys
@@ -24,17 +23,19 @@ from test_framework.util import assert_equal, connect_nodes, sync_blocks, wait_u
 USE_LVMT = os.environ.get("USE_LVMT_STORAGE", "").lower() in ("1", "true", "yes")
 
 ERA_EPOCH_COUNT = 100
-# The epochs the restarted nodes executed before they went down.
-EPOCHS_BEFORE_STOP = 60
-# Enough for the stable checkpoint of the running node to move several eras
-# past what the stopped nodes executed.
-EPOCHS_WHILE_DOWN = 6 * ERA_EPOCH_COUNT
+# The epochs the restarted nodes executed before they went down: past the
+# first era, so that the miner's era genesis moves and it drops old bodies.
+EPOCHS_BEFORE_STOP = 250
+# Enough for the stable checkpoint to move past what the stopped nodes
+# executed, and less than two eras, so that they replay.
+EPOCHS_WHILE_DOWN = 180
 
 MINER = 0
 ARCHIVE = 1
 DEFAULT_TYPE = 2
 
 SKIP_STATE_SYNC_MARKER = "skip state sync"
+REPLAY_CHOICE_MARKER = "catch up by Replay"
 STATE_SYNC_MARKERS = ["start to sync state", "sync state status"]
 
 
@@ -55,11 +56,7 @@ class RestartAcrossEraTest(ConfluxTestFramework):
 
     def setup_network(self):
         self.add_nodes(self.num_nodes)
-        # The restarted nodes replay from the epochs they executed before
-        # going down, so a peer must still hold those block bodies. A node of
-        # the default type drops the bodies of old eras; an archive node keeps
-        # them.
-        self.start_node(MINER, ["--archive"], phase_to_wait=None)
+        self.start_node(MINER, phase_to_wait=None)
         self.start_node(ARCHIVE, ["--archive"], phase_to_wait=None)
         self.start_node(DEFAULT_TYPE, phase_to_wait=None)
         for i in (ARCHIVE, DEFAULT_TYPE):
@@ -82,7 +79,8 @@ class RestartAcrossEraTest(ConfluxTestFramework):
         nonce = miner.get_nonce(miner.GENESIS_ADDR)
         for i, addr in enumerate(receivers):
             miner.send_tx(miner.new_tx(receiver=addr, nonce=nonce + i, value=10 ** 18))
-        miner.generate_empty_blocks(EPOCHS_BEFORE_STOP)
+        for _ in range(EPOCHS_BEFORE_STOP // 50):
+            miner.generate_empty_blocks(50)
         sync_blocks(self.nodes)
         for i in (ARCHIVE, DEFAULT_TYPE):
             client = RpcClient(self.nodes[i])
@@ -103,14 +101,13 @@ class RestartAcrossEraTest(ConfluxTestFramework):
 
         # In batches: one call for all of them can outlast the RPC timeout
         # under MPT on a loaded machine.
-        for _ in range(EPOCHS_WHILE_DOWN // 50):
-            miner.generate_empty_blocks(50)
+        for _ in range(EPOCHS_WHILE_DOWN // 30):
+            miner.generate_empty_blocks(30)
         miner_checkpoint = miner.epoch_number("latest_checkpoint")
         self.log.info("miner: best epoch %d, checkpoint %d",
                       miner.epoch_number(), miner_checkpoint)
-        assert miner_checkpoint > max(executed_before_stop.values()) + ERA_EPOCH_COUNT, \
-            "the stable checkpoint did not move far enough past the stopped nodes " \
-            "for the restart to cross an era"
+        assert miner_checkpoint > 0, \
+            "the miner's era genesis did not move, so it dropped no block bodies"
 
         offsets = {}
         for i in (ARCHIVE, DEFAULT_TYPE):
@@ -130,13 +127,19 @@ class RestartAcrossEraTest(ConfluxTestFramework):
                 assert_equal(client.get_balance(addr, hex(tip_state)),
                              miner.get_balance(addr, hex(tip_state)))
 
-        # The miner must still be running: under LVMT it used to panic when
-        # asked for a checkpoint snapshot.
         miner.epoch_number()
 
         if USE_LVMT:
             for i in (ARCHIVE, DEFAULT_TYPE):
                 log_text = self._read_log(i, offsets[i])
+                # An archive node has no sync_state_epoch_gap and may leave
+                # the header phase before the headers arrive, then catch up
+                # in the normal phase without having to choose.
+                if i == DEFAULT_TYPE:
+                    assert REPLAY_CHOICE_MARKER in log_text, \
+                        "node {} did not have to choose: its stable " \
+                        "checkpoint did not move past its local " \
+                        "states".format(i)
                 assert SKIP_STATE_SYNC_MARKER in log_text, \
                     "node {} did not replay from its own state".format(i)
                 for marker in STATE_SYNC_MARKERS:

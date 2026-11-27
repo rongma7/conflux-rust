@@ -10,7 +10,7 @@ use crate::{
         consensus_inner::{
             confirmation_meter::ConfirmationMeter,
             consensus_executor::{ConsensusExecutor, EpochExecutionTask},
-            ConsensusGraphInner, NULL,
+            CatchUpChoice, ConsensusGraphInner, NULL,
         },
         pivot_hint::PivotHint,
         pos_handler::PosVerifier,
@@ -810,7 +810,7 @@ impl ConsensusNewBlockHandler {
         let new_stable_height = self.stable_height_by_consensus(inner);
         if new_stable_height != inner.cur_era_stable_height
             && inner.header_only
-            && !self.local_state_reaches(inner, new_stable_height)
+            && self.holds_stable_for_replay(inner, new_stable_height)
         {
             return inner.cur_era_stable_height;
         }
@@ -818,39 +818,112 @@ impl ConsensusNewBlockHandler {
     }
 
     /// Whether, while only headers are being synced, the stable checkpoint
-    /// may move to `height` as far as the local states are concerned.
+    /// must stay where it is instead of moving to `height`.
     ///
     /// Moving the stable checkpoint moves the era genesis behind it, and the
-    /// blocks below the era genesis leave the consensus graph. A store that
-    /// keeps every committed state and holds more than the genesis replays
-    /// from its own states instead of importing a checkpoint state, and the
-    /// replay runs along the pivot chain in the graph, so the stable
-    /// checkpoint must stay where this node has the state. Any other store
-    /// syncs the checkpoint state when it is missing, so the stable
-    /// checkpoint moves freely.
-    fn local_state_reaches(
-        &self, inner: &ConsensusGraphInner, height: u64,
+    /// blocks below the era genesis leave the consensus graph. A node that
+    /// replays from its own states replays along the pivot chain in the
+    /// graph, so its stable checkpoint must stay at a height with local
+    /// state. A node that imports the state of the checkpoint instead lets
+    /// the checkpoint move freely.
+    ///
+    /// The choice is made once, the first time the checkpoint would move
+    /// past the local states, by an engine that reports the store status and
+    /// holds states beyond the genesis. With L the highest local state on
+    /// the pivot chain and M the latest epoch of the peers, the node replays
+    /// if L >= M - 2 * era_epoch_count, and imports otherwise. The stable
+    /// checkpoint of a peer stays an era below its best epoch, and its era
+    /// genesis an era below its stable checkpoint, so above M - 2 *
+    /// era_epoch_count every peer still keeps the block bodies the replay
+    /// needs. Below it a peer of the full type may have dropped them.
+    fn holds_stable_for_replay(
+        &self, inner: &mut ConsensusGraphInner, height: u64,
     ) -> bool {
+        match inner.catch_up_choice {
+            Some(CatchUpChoice::Replay) => return true,
+            Some(CatchUpChoice::Import) => return false,
+            None => {}
+        }
         let status = self
             .storage
             .store_status()
             .expect("the storage engine must report the store status");
         if status != Some(StoreStatus::Other) {
-            return true;
+            // An engine without the status syncs the checkpoint state when
+            // its execution commitment is missing; an empty or genesis-only
+            // store has nothing to replay from.
+            return false;
         }
+        if self.has_local_state_at(inner, height) {
+            return false;
+        }
+        let peer_epoch = match inner.catch_up_peer_epoch {
+            Some(epoch) => epoch,
+            None => {
+                debug!(
+                    "keep the stable checkpoint at height {}: no local state \
+                     at height {} and the latest epoch of the peers is not \
+                     known yet",
+                    inner.cur_era_stable_height, height
+                );
+                return true;
+            }
+        };
+        let local_tip = self.local_state_tip(inner, height);
+        let era_epoch_count = inner.inner_conf.era_epoch_count;
+        let choice = match local_tip {
+            Some(tip) if tip + 2 * era_epoch_count >= peer_epoch => {
+                CatchUpChoice::Replay
+            }
+            _ => CatchUpChoice::Import,
+        };
+        info!(
+            "catch up by {:?}: local state up to height {:?}, latest epoch of \
+             the peers {}, era_epoch_count {}, stable checkpoint {} would \
+             move to {}",
+            choice,
+            local_tip,
+            peer_epoch,
+            era_epoch_count,
+            inner.cur_era_stable_height,
+            height
+        );
+        inner.catch_up_choice = Some(choice);
+        choice == CatchUpChoice::Replay
+    }
+
+    fn has_local_state_at(
+        &self, inner: &ConsensusGraphInner, height: u64,
+    ) -> bool {
         let hash = inner.arena[inner.get_pivot_block_arena_index(height)].hash;
-        let reaches = self
-            .storage
+        self.storage
             .usable_as_base(&hash)
-            .expect("the storage engine must answer whether a state exists");
-        if !reaches {
-            debug!(
-                "keep the stable checkpoint at height {}: no local state at \
-                 height {} ({:?})",
-                inner.cur_era_stable_height, height, hash
-            );
+            .expect("the storage engine must answer whether a state exists")
+    }
+
+    /// The highest pivot height below `above` with local state, searched
+    /// down to the current stable checkpoint. `None` if the stable
+    /// checkpoint has no local state either.
+    ///
+    /// The local states on the pivot chain form one range: a state is only
+    /// computed on top of its parent's.
+    fn local_state_tip(
+        &self, inner: &ConsensusGraphInner, above: u64,
+    ) -> Option<u64> {
+        let mut low = inner.cur_era_stable_height;
+        if !self.has_local_state_at(inner, low) {
+            return None;
         }
-        reaches
+        let mut high = above;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self.has_local_state_at(inner, mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        Some(low)
     }
 
     /// The height the stable checkpoint moves to by the consensus rules

@@ -527,7 +527,28 @@ pub struct ConsensusGraphInner {
 
     /// `true` before we enter `CacheUpSyncBlock`. We need to execute
     /// transactions and process state if it's `false`.
-    header_only: bool,
+    pub(crate) header_only: bool,
+
+    /// The latest epoch of the peers, as last seen while syncing headers.
+    /// Used to choose how to catch up (`catch_up_choice`).
+    pub(crate) catch_up_peer_epoch: Option<u64>,
+    /// How this node catches up from its local state, once chosen. Only an
+    /// engine reporting the store status (`StorageEngine::store_status`)
+    /// makes the choice, while only headers are synced; see
+    /// `ConsensusNewBlockHandler::should_move_stable_height`.
+    pub(crate) catch_up_choice: Option<CatchUpChoice>,
+}
+
+/// How a node with local states beyond the genesis catches up with the
+/// network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUpChoice {
+    /// Keep the stable checkpoint at a height with local state and replay the
+    /// blocks after it.
+    Replay,
+    /// Let the stable checkpoint move past the local states and import the
+    /// state of the new checkpoint from peers.
+    Import,
 }
 
 impl MallocSizeOf for ConsensusGraphInner {
@@ -644,6 +665,8 @@ impl ConsensusGraphInner {
             best_terminals_reorg_height: NULLU64,
             has_timer_block_in_anticone_cache: Default::default(),
             header_only: true,
+            catch_up_peer_epoch: None,
+            catch_up_choice: None,
         };
 
         // NOTE: Only genesis block will be first inserted into consensus graph

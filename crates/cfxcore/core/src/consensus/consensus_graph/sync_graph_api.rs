@@ -1,7 +1,8 @@
 pub use crate::consensus::consensus_inner::ConsensusGraphInner;
 
+use crate::consensus::consensus_inner::CatchUpChoice;
+
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
-use cfx_storage::StoreStatus;
 use cfx_types::{H256, U256};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::EpochId;
@@ -117,6 +118,7 @@ impl ConsensusGraph {
     /// Check if we have downloaded all the headers to find the lowest needed
     /// checkpoint. We can enter `CatchUpCheckpoint` if it's true.
     pub fn catch_up_completed(&self, peer_median_epoch: u64) -> bool {
+        self.note_peer_epoch_for_catch_up(peer_median_epoch);
         let stable_genesis_height = self
             .data_man
             .block_height_by_hash(
@@ -147,17 +149,24 @@ impl ConsensusGraph {
         true
     }
 
-    /// Whether this node will replay from its own states rather than import
-    /// a checkpoint state. Such a node keeps the stable checkpoint at its
-    /// local states while headers sync (`should_move_stable_height`), so the
-    /// old eras stay in the graph; waiting for the headers to come close to
-    /// the peers would only pile them up, and the checkpoint the wait is
-    /// meant to pick is already fixed.
+    /// Whether this node replays from its own states rather than import a
+    /// checkpoint state. Such a node keeps the stable checkpoint at its local
+    /// states while headers sync (`should_move_stable_height`), so the old
+    /// eras stay in the graph; waiting for the headers to come close to the
+    /// peers would only pile them up, and the checkpoint the wait is meant to
+    /// pick is already fixed.
     fn replays_from_local_state(&self) -> bool {
-        self.storage
-            .store_status()
-            .expect("the storage engine must report the store status")
-            == Some(StoreStatus::Other)
+        self.inner.read().catch_up_choice == Some(CatchUpChoice::Replay)
+    }
+
+    /// Record the latest epoch of the peers seen while syncing headers. It
+    /// decides whether a node with local states replays or imports
+    /// (`should_move_stable_height`).
+    pub fn note_peer_epoch_for_catch_up(&self, peer_epoch: u64) {
+        let mut inner = self.inner.write();
+        if inner.header_only {
+            inner.catch_up_peer_epoch = Some(peer_epoch);
+        }
     }
 
     // FIXME store this in BlockDataManager
