@@ -95,6 +95,15 @@ pub struct LvmtStorageEngine {
     /// configuration only lets an archive node turn on, keeps the full state
     /// history under the MPT engine.
     keep_full_history: bool,
+    /// The historical GC, run on a thread of its own.
+    history_gc: Arc<HistoryGc>,
+}
+
+#[derive(Default)]
+struct HistoryGc {
+    running: std::sync::atomic::AtomicBool,
+    /// The lowest readable height, as of the last collection.
+    floor: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot served to peers: the commit, the receiver's base and the chunk
@@ -356,6 +365,11 @@ impl LvmtStorageEngine {
             conf.additional_maintained_snapshot_count,
             conf.consensus_param.snapshot_epoch_count,
         );
+        let history_gc = Arc::new(HistoryGc::default());
+        history_gc.floor.store(
+            manager.history_floor().map_err(backend_to_storage_err)?,
+            std::sync::atomic::Ordering::Release,
+        );
         let keep_full_history = conf.enable_single_mpt_storage;
         if keep_full_history {
             info!(
@@ -370,6 +384,7 @@ impl LvmtStorageEngine {
             exports: Default::default(),
             genesis: Mutex::new((None, None)),
             keep_full_history,
+            history_gc,
         })
     }
 
@@ -455,36 +470,74 @@ fn lvmt_root(single_hash: storage2::H256) -> StateRoot {
 impl LvmtStorageEngine {
     /// Raises the lowest readable height of the historical part to the
     /// stable checkpoint minus an era, where the MPT engine keeps its era
-    /// genesis, and returns the floor applied. The engine lowers it to the
-    /// historical tip and below every snapshot being served. A floor not
-    /// above the current one costs nothing, so the stable checkpoint, which
-    /// moves an era at a time, is what triggers the work. Nothing is collected
-    /// when the full history is kept.
+    /// genesis, and returns the lowest readable height as of the last
+    /// collection finished. The engine lowers the floor to the historical tip
+    /// and below every snapshot being served. Only a floor above the current
+    /// one starts a collection, so the stable checkpoint, which moves an era
+    /// at a time, is what triggers the work. Nothing is collected when the
+    /// full history is kept.
+    ///
+    /// Reads between the floor reported and the one applied fail as reads of
+    /// any state no longer held: the state availability boundary lags the
+    /// collection by one call.
     fn collect_history(&self, view: &dyn StateConfirmedView) -> u64 {
+        use std::sync::atomic::Ordering;
         if self.keep_full_history {
             return 0;
         }
         let floor = view
             .stable_checkpoint_height()
             .saturating_sub(view.era_epoch_count());
-        let started = std::time::Instant::now();
-        match self.manager.gc_history(floor) {
-            Ok(applied) => {
-                if started.elapsed() > std::time::Duration::from_millis(100) {
-                    info!(
-                        "LVMT historical GC to height {} (asked {}) took {:?}",
-                        applied,
-                        floor,
-                        started.elapsed()
-                    );
-                }
-                applied
-            }
-            Err(e) => {
-                warn!("LVMT historical GC to height {} failed: {:?}", floor, e);
-                self.manager.history_floor().unwrap_or(0)
+        let gc = &self.history_gc;
+        // It costs time linear in what is collected, under the storage write
+        // lock, so it runs on a thread of its own rather than hold up the
+        // consensus thread; the floor reported is the one of the last
+        // collection. A collection under way covers the next floor too: the
+        // next call starts one if the floor is still above.
+        if floor > gc.floor.load(Ordering::Acquire)
+            && !gc.running.swap(true, Ordering::AcqRel)
+        {
+            let manager = self.manager.clone();
+            let gc_on_thread = gc.clone();
+            let spawned = std::thread::Builder::new()
+                .name("LVMT history GC".into())
+                .spawn(move || {
+                    let gc = gc_on_thread;
+                    let started = std::time::Instant::now();
+                    let applied = match manager.gc_history(floor) {
+                        Ok(applied) => {
+                            if started.elapsed()
+                                > std::time::Duration::from_millis(100)
+                            {
+                                info!(
+                                    "LVMT historical GC to height {} (asked \
+                                     {}) took {:?}",
+                                    applied,
+                                    floor,
+                                    started.elapsed()
+                                );
+                            }
+                            Some(applied)
+                        }
+                        Err(e) => {
+                            warn!(
+                                "LVMT historical GC to height {} failed: {:?}",
+                                floor, e
+                            );
+                            manager.history_floor().ok()
+                        }
+                    };
+                    if let Some(applied) = applied {
+                        gc.floor.store(applied, Ordering::Release);
+                    }
+                    gc.running.store(false, Ordering::Release);
+                });
+            if let Err(e) = spawned {
+                warn!("LVMT: cannot start the historical GC: {}", e);
+                gc.running.store(false, Ordering::Release);
             }
         }
+        gc.floor.load(Ordering::Acquire)
     }
 }
 
@@ -691,11 +744,11 @@ impl StorageEngine for LvmtStorageEngine {
         if non_pivot_removed || adjust_pending_root {
             let migrate = if adjust_pending_root {
                 // The engine finds the new root as the ancestor of the
-                // given commit at `target_height`. Up to cfx-storage2
-                // `c2dadf6` the search starts at the commit's parent, so a
-                // commit at the target itself is never found (fixed later
-                // upstream); the confirmed pivot block, strictly above the
-                // target, is found either way.
+                // given commit at `target_height`. Before cfx-storage2
+                // `8e74023` the search started at the commit's parent, so a
+                // commit at the target itself was never found; the confirmed
+                // pivot block, strictly above the target, is found either
+                // way.
                 let confirmed_hash =
                     match view.pivot_hash_at_height(confirmed_height) {
                         Ok(hash) => hash,
