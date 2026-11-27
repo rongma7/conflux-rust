@@ -29,7 +29,15 @@ sys.path.insert(1, os.path.dirname(sys.path[0]))
 
 from conflux.rpc import RpcClient
 from test_framework.test_framework import ConfluxTestFramework
-from test_framework.util import assert_equal, connect_nodes, sync_blocks, wait_until
+from conflux.filter import Filter
+from test_framework.util import (
+    assert_equal,
+    assert_raises_rpc_error,
+    connect_nodes,
+    sync_blocks,
+    wait_until,
+)
+from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
 
 ERA_EPOCH_COUNT = 100
 EPOCHS_BEFORE_STOP = 250
@@ -41,7 +49,7 @@ DEFAULT_TYPE = 2
 
 IMPORT_CHOICE_MARKER = "catch up by Import"
 IMPORTED_MARKER = "LVMT snapshot of"
-CANDIDATE_RE = re.compile(r"start to sync state, snapshot_to_sync = LvmtSync \{[^}]*base: (Some|None)")
+CANDIDATE_RE = re.compile(r"start to sync state, snapshot_to_sync = LvmtSync \{ height: (\d+),[^}]*base: (Some|None)")
 
 
 class RestartAcrossEraImportTest(ConfluxTestFramework):
@@ -137,14 +145,45 @@ class RestartAcrossEraImportTest(ConfluxTestFramework):
                 assert candidate, "node {} did not request a snapshot".format(i)
                 assert IMPORTED_MARKER in log_text, \
                     "node {} did not finish the import".format(i)
-                self.log.info("node %d imported with base %s", i, candidate.group(1))
-                assert_equal(candidate.group(1), self.expected_base)
+                self.log.info("node %d imported with base %s", i, candidate.group(2))
+                assert_equal(candidate.group(2), self.expected_base)
                 # With a base, the accounts written before the stop are not
                 # sent again: their balances at the tip, checked above, come
                 # from the node's own store. What it held below the stable
                 # checkpoint minus an era is collected afterwards, as on
                 # every node, so the history before the stop is not checked.
+                self._check_reads_below_import(i, int(candidate.group(1)), early_receivers[0])
 
+    def _check_reads_below_import(self, index, imported_height, addr):
+        """RPC reads below the imported checkpoint. The gap between the
+        node's old states and the checkpoint is refused, not read wrong.
+        Below it, the node of the default type refuses as well: its reads
+        start at the checkpoint. The archive node of the test framework keeps
+        the full state history (`enable_single_mpt_storage`), so it answers
+        from its own states before the stop when the import went on top of
+        them, and refuses when they were not kept. Logs there have no
+        receipts on the node: asking for them fails or finds nothing, and the
+        node keeps serving."""
+        client = RpcClient(self.nodes[index])
+        in_gap = imported_height - 50
+        assert in_gap > EPOCHS_BEFORE_STOP
+        old = EPOCHS_BEFORE_STOP // 2
+        assert_raises_rpc_error(None, "does not exist", client.get_balance, addr, hex(in_gap))
+        if index == ARCHIVE and self.expected_base == "Some":
+            # Sent 10 ** 18 in the first epochs, nothing since.
+            assert_equal(client.get_balance(addr, hex(old)), 10 ** 18)
+        else:
+            assert_raises_rpc_error(None, "does not exist", client.get_balance, addr, hex(old))
+        for height in (in_gap, old):
+            try:
+                logs = client.get_logs(Filter(from_epoch=hex(height), to_epoch=hex(height)))
+                assert_equal(logs, [])
+                outcome = "no logs"
+            except ReceivedErrorResponseError as e:
+                outcome = e.response.message
+            self.log.info("node %d: logs at epoch %d below the import at %d: %s",
+                          index, height, imported_height, outcome)
+        assert client.epoch_number() >= imported_height
 
 if __name__ == "__main__":
     RestartAcrossEraImportTest().main()
