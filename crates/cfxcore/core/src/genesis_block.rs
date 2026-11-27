@@ -25,7 +25,7 @@ use cfx_parameters::{
     staking::POS_VOTE_PRICE,
 };
 use cfx_statedb::StateDb;
-use cfx_storage::StorageManager;
+use cfx_storage::{StorageEngine, StorageManager, StoreStatus};
 use cfx_types::{
     address_util::AddressUtil, cal_contract_address_with_space, Address,
     AddressSpaceUtil, AddressWithSpace, CreateContractAddressType, Space, H256,
@@ -410,12 +410,21 @@ pub fn genesis_block(
         genesis.hash()
     );
 
-    state
-        .commit(
-            genesis.block_header.hash(),
-            /* debug_record = */ debug_record.as_mut(),
-        )
-        .unwrap();
+    // An engine that reports the store status takes the genesis only into an
+    // empty store: after an import or a GC the genesis may not be readable,
+    // and committing it again on top of other commits would fail. Its root
+    // was computed above; the engine answers it for the genesis.
+    let store_status = storage_manager
+        .store_status()
+        .expect("the storage engine must report the store status");
+    if store_status.map_or(true, |status| status == StoreStatus::Empty) {
+        state
+            .commit(
+                genesis.block_header.hash(),
+                /* debug_record = */ debug_record.as_mut(),
+            )
+            .unwrap();
+    }
     genesis.block_header.pow_hash = Some(Default::default());
     debug!(
         "genesis debug_record {}",

@@ -6,7 +6,7 @@ use crate::{
     message::{GetMaybeRequestId, Message, MessageProtocolVersionBound, MsgId},
     sync::{
         message::{msgid, Context, Handleable, SnapshotChunkRequest},
-        state::storage::Chunk,
+        state::storage::{SnapshotChunk, SnapshotChunkId},
         Error, SYNC_PROTO_V1, SYNC_PROTO_V3,
     },
 };
@@ -17,7 +17,7 @@ use rlp_derive::{RlpDecodable, RlpEncodable};
 #[derive(RlpDecodable, RlpEncodable)]
 pub struct SnapshotChunkResponse {
     pub request_id: u64,
-    pub chunk: Chunk,
+    pub chunk: SnapshotChunk,
 }
 
 build_msg_impl! {
@@ -34,13 +34,31 @@ impl Handleable for SnapshotChunkResponse {
             &ctx.manager.request_manager,
         )?;
 
-        debug!(
-            "handle_snapshot_chunk_response key={:?} chunk_len={}",
-            request.chunk_key,
-            self.chunk.keys.len()
-        );
-
-        if let Err(e) = self.chunk.validate(&request.chunk_key) {
+        let valid = match (&request.chunk_key, &self.chunk) {
+            (
+                SnapshotChunkId::Ranged(chunk_key),
+                SnapshotChunk::Ranged(chunk),
+            ) => {
+                debug!(
+                    "handle_snapshot_chunk_response key={:?} chunk_len={}",
+                    chunk_key,
+                    chunk.keys.len()
+                );
+                chunk.validate(chunk_key)
+            }
+            // The storage engine verifies LVMT chunks when it applies them.
+            (SnapshotChunkId::Lvmt(_), SnapshotChunk::Lvmt(bytes))
+                if !bytes.is_empty() =>
+            {
+                debug!(
+                    "handle_snapshot_chunk_response LVMT chunk of {} bytes",
+                    bytes.len()
+                );
+                Ok(())
+            }
+            _ => Err(Error::EmptySnapshotChunk.into()),
+        };
+        if let Err(e) = valid {
             debug!("failed to validate the snapshot chunk, error = {}", e);
             // TODO: is the "other" peer guaranteed to have the chunk?
             // How did we pass the peer list?

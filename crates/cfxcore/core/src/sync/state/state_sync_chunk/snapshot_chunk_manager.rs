@@ -2,7 +2,10 @@ use crate::sync::{
     message::{msgid, Context, SnapshotChunkRequest},
     state::{
         state_sync_chunk::restore::Restorer,
-        storage::{Chunk, ChunkKey, RangedManifest, SnapshotSyncCandidate},
+        storage::{
+            Chunk, ChunkKey, RangedManifest, SnapshotChunkId,
+            SnapshotSyncCandidate,
+        },
     },
     synchronization_state::PeerFilter,
 };
@@ -145,7 +148,7 @@ impl SnapshotChunkManager {
 
         let request = SnapshotChunkRequest::new(
             self.snapshot_candidate.clone(),
-            chunk_key.clone(),
+            SnapshotChunkId::Ranged(chunk_key.clone()),
         );
 
         ctx.manager.request_manager.request_with_delay(

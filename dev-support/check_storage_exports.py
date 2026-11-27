@@ -46,6 +46,8 @@ WHITELIST = {
     # the recovery handshake types, which appear on StorageEngine's signature
     "ConsensusRecoveryView",
     "RecoveryPlan",
+    # the store status, which appears on StorageEngine's signature
+    "StoreStatus",
     # the construction configuration
     "StorageConfiguration",
     "ConsensusParam",
@@ -86,6 +88,11 @@ EXCEPTIONS = {
         "SnapshotInfo",
         "SnapshotKeptToProvideSyncStatus",
         "DeltaMptIterator",
+        # the LVMT snapshot sync entry points
+        "LvmtChunkApplied",
+        "LvmtImportRefused",
+        "LvmtImportSession",
+        "LvmtManifestInfo",
     },
     "4. the delta MPT key prefix type and its derivation (4.2)": {
         "DeltaMptKeyPadding",

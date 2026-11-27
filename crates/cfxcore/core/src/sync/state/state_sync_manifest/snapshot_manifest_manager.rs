@@ -6,7 +6,7 @@ use crate::{
         message::{
             msgid, Context, SnapshotManifestRequest, SnapshotManifestResponse,
         },
-        state::storage::SnapshotSyncCandidate,
+        state::storage::{SnapshotManifest, SnapshotSyncCandidate},
         synchronization_state::PeerFilter,
         SynchronizationProtocolHandler,
     },
@@ -17,7 +17,10 @@ use cfx_parameters::{
     consensus::DEFERRED_STATE_EPOCH_COUNT,
     consensus_internal::REWARD_EPOCH_COUNT,
 };
-use cfx_storage::{SnapshotInfo, SnapshotKeptToProvideSyncStatus, TrieProof};
+use cfx_storage::{
+    LvmtImportRefused, LvmtImportSession, LvmtManifestInfo, SnapshotInfo,
+    SnapshotKeptToProvideSyncStatus, TrieProof,
+};
 use cfx_types::{option_vec_to_hex, H256};
 use network::node_table::NodeId;
 use primitives::{
@@ -44,6 +47,22 @@ pub struct SnapshotManifestManager {
 
     related_data: Option<RelatedData>,
     config: SnapshotManifestConfig,
+
+    /// What the storage engine made of an LVMT manifest; set with the
+    /// related data.
+    pub lvmt_outcome: Option<LvmtManifestOutcome>,
+}
+
+/// What the storage engine made of a verified LVMT manifest.
+pub enum LvmtManifestOutcome {
+    /// The import started; these chunks are to be applied.
+    Ready(LvmtImportSession, Vec<Vec<u8>>),
+    /// The local history is on another fork than the snapshot: truncate it
+    /// to the common ancestor and request again.
+    BaseNotAncestor,
+    /// The historical tip is not the base the request named: request again
+    /// with the current tip.
+    BaseIsNotTheTip,
 }
 
 #[derive(Clone)]
@@ -74,6 +93,7 @@ impl SnapshotManifestManager {
             chunk_boundary_proofs: vec![],
             related_data: None,
             config,
+            lvmt_outcome: None,
         };
         manager.request_manifest(io, sync_handler, None);
         manager
@@ -108,11 +128,25 @@ impl SnapshotManifestManager {
             return Ok(None);
         }
 
+        let manifest = match &response.manifest {
+            SnapshotManifest::Ranged(manifest)
+                if !self.snapshot_candidate.is_lvmt() =>
+            {
+                manifest.clone()
+            }
+            SnapshotManifest::Lvmt(_) if self.snapshot_candidate.is_lvmt() => {
+                return self
+                    .handle_lvmt_manifest_response(ctx, response, request);
+            }
+            _ => bail!(Error::InvalidSnapshotManifest(
+                "manifest of the wrong kind".into(),
+            )),
+        };
         info!(
             "Snapshot manifest received, checkpoint = {:?}, chunk_boundaries.len()={}, \
             start={}, next={}",
-            self.snapshot_candidate, response.manifest.chunk_boundaries.len(),
-            option_vec_to_hex(request.start_chunk.as_ref()), option_vec_to_hex(response.manifest.next.as_ref())
+            self.snapshot_candidate, manifest.chunk_boundaries.len(),
+            option_vec_to_hex(request.start_chunk.as_ref()), option_vec_to_hex(manifest.next.as_ref())
         );
 
         // validate blame state if requested
@@ -164,8 +198,7 @@ impl SnapshotManifestManager {
                     }
                 };
 
-            if let Err(e) =
-                response.manifest.validate(&snapshot_info.merkle_root, None)
+            if let Err(e) = manifest.validate(&snapshot_info.merkle_root, None)
             {
                 warn!("failed to validate snapshot manifest, error = {:?}", e);
                 bail!(Error::InvalidSnapshotManifest(
@@ -198,7 +231,7 @@ impl SnapshotManifestManager {
                     "missing related data for non-initial manifest".into(),
                 )),
             };
-            if let Err(e) = response.manifest.validate(
+            if let Err(e) = manifest.validate(
                 &related_data.snapshot_info.merkle_root,
                 self.chunk_boundaries.last().map(|b| b.as_slice()),
             ) {
@@ -209,15 +242,156 @@ impl SnapshotManifestManager {
             }
         }
         self.chunk_boundaries
-            .extend_from_slice(&response.manifest.chunk_boundaries);
+            .extend_from_slice(&manifest.chunk_boundaries);
         self.chunk_boundary_proofs
-            .extend_from_slice(&response.manifest.chunk_boundary_proofs);
-        if response.manifest.next.is_none() {
+            .extend_from_slice(&manifest.chunk_boundary_proofs);
+        if manifest.next.is_none() {
             return Ok(self.related_data.clone());
         } else {
-            self.request_manifest(ctx.io, ctx.manager, response.manifest.next);
+            self.request_manifest(ctx.io, ctx.manager, manifest.next);
         }
         Ok(None)
+    }
+
+    /// An LVMT manifest comes in one response. Its blame states and receipts
+    /// are checked as for MPT; then its header against the state root the
+    /// blame states prove, and its base against the request; then the
+    /// storage engine verifies the rest and starts the import.
+    fn handle_lvmt_manifest_response(
+        &mut self, ctx: &Context, response: SnapshotManifestResponse,
+        request: &SnapshotManifestRequest,
+    ) -> Result<Option<RelatedData>, Error> {
+        let manifest = match &response.manifest {
+            SnapshotManifest::Lvmt(manifest) => manifest,
+            _ => unreachable!("checked by the caller"),
+        };
+        if !request.is_initial_request() || self.related_data.is_some() {
+            bail!(Error::InvalidSnapshotManifest(
+                "an LVMT manifest comes in one response".into(),
+            ));
+        }
+        info!(
+            "LVMT snapshot manifest received, checkpoint = {:?}, {} bytes",
+            self.snapshot_candidate,
+            manifest.len()
+        );
+        let snapshot_epoch_id =
+            *self.snapshot_candidate.get_snapshot_epoch_id();
+        let (
+            blame_vec_offset,
+            state_root_with_aux_info,
+            snapshot_info,
+            parent_snapshot_info,
+        ) = match Self::validate_blame_states(
+            ctx,
+            &snapshot_epoch_id,
+            &self.trusted_blame_block,
+            &response.state_root_vec,
+            &response.receipt_blame_vec,
+            &response.bloom_blame_vec,
+        ) {
+            Some(info_tuple) => info_tuple,
+            None => {
+                warn!("failed to validate the blame state, re-sync manifest from other peer");
+                self.resync_manifest(ctx);
+                bail!(Error::InvalidSnapshotManifest(
+                    "invalid blame state in manifest".into(),
+                ));
+            }
+        };
+        let epoch_receipts = match Self::validate_epoch_receipts(
+            ctx,
+            blame_vec_offset,
+            &snapshot_epoch_id,
+            &response.receipt_blame_vec,
+            &response.bloom_blame_vec,
+            &response.block_receipts,
+        ) {
+            Some(epoch_receipts) => epoch_receipts,
+            None => {
+                warn!("failed to validate the epoch receipts, re-sync manifest from other peer");
+                self.resync_manifest(ctx);
+                bail!(Error::InvalidSnapshotManifest(
+                    "invalid epoch receipts in manifest".into(),
+                ));
+            }
+        };
+
+        let info = match LvmtManifestInfo::decode(manifest) {
+            Ok(info) => info,
+            Err(e) => {
+                self.resync_manifest(ctx);
+                bail!(Error::InvalidSnapshotManifest(format!(
+                    "undecodable LVMT manifest: {}",
+                    e
+                )));
+            }
+        };
+        let expected_base = match &self.snapshot_candidate {
+            SnapshotSyncCandidate::LvmtSync { base, .. } => *base,
+            _ => unreachable!("checked by the caller"),
+        };
+        if info.commit != snapshot_epoch_id
+            || info.height != self.snapshot_candidate.height()
+            || StateRoot::genesis(&info.state_root)
+                != state_root_with_aux_info.state_root
+            || info.base != expected_base
+        {
+            warn!(
+                "LVMT manifest does not match the candidate: commit {:?}, \
+                 height {}, state root {:?}, base {:?}; expected state root \
+                 {:?}",
+                info.commit,
+                info.height,
+                info.state_root,
+                info.base,
+                state_root_with_aux_info.state_root
+            );
+            self.resync_manifest(ctx);
+            bail!(Error::InvalidSnapshotManifest(
+                "LVMT manifest does not match the candidate".into(),
+            ));
+        }
+
+        let engine = ctx
+            .manager
+            .storage
+            .as_lvmt()
+            .expect("an LVMT candidate is only requested by an LVMT node");
+        let outcome = match engine.begin_import(manifest) {
+            Ok(import) => LvmtManifestOutcome::Ready(import, info.chunk_ids),
+            Err(LvmtImportRefused::BaseNotAncestor) => {
+                warn!(
+                    "the local history is not an ancestor of {:?}",
+                    self.snapshot_candidate
+                );
+                LvmtManifestOutcome::BaseNotAncestor
+            }
+            Err(LvmtImportRefused::BaseIsNotTheTip(msg)) => {
+                warn!("the LVMT snapshot base is outdated: {}", msg);
+                LvmtManifestOutcome::BaseIsNotTheTip
+            }
+            Err(LvmtImportRefused::Failed(e)) => {
+                warn!("failed to verify the LVMT manifest: {}", e);
+                self.resync_manifest(ctx);
+                bail!(Error::InvalidSnapshotManifest(format!(
+                    "invalid LVMT manifest: {}",
+                    e
+                )));
+            }
+        };
+        self.lvmt_outcome = Some(outcome);
+        let related_data = RelatedData {
+            true_state_root_by_blame_info: state_root_with_aux_info,
+            blame_vec_offset,
+            receipt_blame_vec: response.receipt_blame_vec,
+            bloom_blame_vec: response.bloom_blame_vec,
+            epoch_receipts,
+            snapshot_info,
+            parent_snapshot_info,
+        };
+        self.related_data = Some(related_data.clone());
+        Ok(Some(related_data))
     }
 
     /// request manifest from random peer

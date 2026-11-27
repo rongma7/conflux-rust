@@ -7,7 +7,7 @@ use crate::{
     message::{GetMaybeRequestId, Message, MessageProtocolVersionBound, MsgId},
     sync::{
         message::{msgid, Context, Handleable, SnapshotManifestRequest},
-        state::storage::RangedManifest,
+        state::storage::SnapshotManifest,
         Error, SYNC_PROTO_V1, SYNC_PROTO_V3,
     },
 };
@@ -20,7 +20,7 @@ use rlp_derive::{RlpDecodable, RlpEncodable};
 #[derive(RlpDecodable, RlpEncodable, Default)]
 pub struct SnapshotManifestResponse {
     pub request_id: u64,
-    pub manifest: RangedManifest,
+    pub manifest: SnapshotManifest,
     // FIXME: this TODO must be addressed before release, or we must have a
     // FIXME: protocol version field
     //

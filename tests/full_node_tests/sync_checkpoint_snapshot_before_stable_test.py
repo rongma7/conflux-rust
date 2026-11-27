@@ -4,14 +4,12 @@ import re
 import shutil
 import sys
 
-if (os.environ.get("USE_LVMT_STORAGE", "").lower() in ("1", "true", "yes") and "--print-test-params" not in sys.argv):
-    # MPT snapshot sync before stable checkpoint does not apply under LVMT.
-    print("Skipping sync_checkpoint_snapshot_before_stable_test under USE_LVMT_STORAGE", flush=True)
-    sys.exit(0)
 import time
 import random
 
 sys.path.insert(1, os.path.dirname(sys.path[0]))
+
+USE_LVMT = os.environ.get("USE_LVMT_STORAGE", "").lower() in ("1", "true", "yes")
 
 from test_framework.test_framework import ConfluxTestFramework
 from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
@@ -207,14 +205,17 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # node refuses here while the archive node, which has the parent
         # snapshot and hence a real intermediate layer, answers normally.
         for epoch in [snapshot_epoch + 1, snapshot_epoch + snapshot_epoch_count]:
-            archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(epoch))
-            assert archive_root["intermediate"] is not None, \
-                "archive node has no intermediate layer for the contract at epoch {}".format(epoch)
-            try:
-                full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(epoch))
-                raise AssertionError("should not answer a node merkle query for epoch {}".format(epoch))
-            except ReceivedErrorResponseError as e:
-                assert "freshly synced snapshot" in e.response.message, e.response.message
+            # LVMT has no layered state, so there are no layer roots to ask
+            # for; only the values below are checked.
+            if not USE_LVMT:
+                archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(epoch))
+                assert archive_root["intermediate"] is not None, \
+                    "archive node has no intermediate layer for the contract at epoch {}".format(epoch)
+                try:
+                    full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(epoch))
+                    raise AssertionError("should not answer a node merkle query for epoch {}".format(epoch))
+                except ReceivedErrorResponseError as e:
+                    assert "freshly synced snapshot" in e.response.message, e.response.message
             # The values are served from the merged snapshot all the same, so
             # the blank intermediate layer is not a blank base: an epoch rolled
             # onto the empty genesis snapshot would answer None here.
@@ -231,10 +232,11 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # the snapshot layer it reports is the merged one, which is the same
         # image the archive node built by executing every epoch.
         next_period_epoch = snapshot_epoch + snapshot_epoch_count + 1
-        full_root = full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(next_period_epoch))
-        archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(next_period_epoch))
-        assert full_root["snapshot"] is not None
-        assert_equal(full_root["snapshot"], archive_root["snapshot"])
+        if not USE_LVMT:
+            full_root = full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(next_period_epoch))
+            archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(next_period_epoch))
+            assert full_root["snapshot"] is not None
+            assert_equal(full_root["snapshot"], archive_root["snapshot"])
 
     def run_test(self):
         num_blocks = 2950
@@ -347,25 +349,28 @@ class SyncCheckpointTests(ConfluxTestFramework):
         self._check_synced_landing("after a restart", full_node_client, archive_node_client,
                                    snapshot_epoch, snapshot_epoch_count, contract_addr, expected_pos0)
 
-        # The same disk on the first boot of a binary which has the version
-        # index, which is what upgrading a node that synced under an older one
-        # looks like. The index is gone and the rebuild has to put the landing
-        # back into it from the snapshot registry, where the landing period's
-        # own layers were never registered, because they were never downloaded.
-        self.log.info("Restarting the full node with its state index removed")
-        self.nodes[full_node_index].stop_node()
-        self.nodes[full_node_index].wait_until_stopped()
-        self._remove_state_index(full_node_index)
-        rebuild_log_offset = self._log_size(full_node_index)
-        self.start_node(full_node_index, None, phase_to_wait=None)
-        for i in range(self.num_nodes - 1):
-            connect_nodes(self.nodes, full_node_index, i)
-        self.nodes[full_node_index].wait_for_phase(["NormalSyncPhase"], wait_time=240)
-        wait_until(lambda: full_node_client.epoch_number("latest_state") == archive_node_client.epoch_number("latest_state"))
-        self._check_index_was_rebuilt(
-            self._read_log(full_node_index, rebuild_log_offset), snapshot_epoch)
-        self._check_synced_landing("after the state index was rebuilt", full_node_client, archive_node_client,
-                                   snapshot_epoch, snapshot_epoch_count, contract_addr, expected_pos0)
+        # The state index and its rebuild belong to the MPT engine; LVMT keeps
+        # no such index.
+        if not USE_LVMT:
+            # The same disk on the first boot of a binary which has the version
+            # index, which is what upgrading a node that synced under an older one
+            # looks like. The index is gone and the rebuild has to put the landing
+            # back into it from the snapshot registry, where the landing period's
+            # own layers were never registered, because they were never downloaded.
+            self.log.info("Restarting the full node with its state index removed")
+            self.nodes[full_node_index].stop_node()
+            self.nodes[full_node_index].wait_until_stopped()
+            self._remove_state_index(full_node_index)
+            rebuild_log_offset = self._log_size(full_node_index)
+            self.start_node(full_node_index, None, phase_to_wait=None)
+            for i in range(self.num_nodes - 1):
+                connect_nodes(self.nodes, full_node_index, i)
+            self.nodes[full_node_index].wait_for_phase(["NormalSyncPhase"], wait_time=240)
+            wait_until(lambda: full_node_client.epoch_number("latest_state") == archive_node_client.epoch_number("latest_state"))
+            self._check_index_was_rebuilt(
+                self._read_log(full_node_index, rebuild_log_offset), snapshot_epoch)
+            self._check_synced_landing("after the state index was rebuilt", full_node_client, archive_node_client,
+                                       snapshot_epoch, snapshot_epoch_count, contract_addr, expected_pos0)
 
         self.nodes[full_node_index].stop_node()
         self.nodes[full_node_index].wait_until_stopped()

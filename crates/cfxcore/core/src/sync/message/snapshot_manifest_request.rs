@@ -14,7 +14,10 @@ use crate::{
             SnapshotManifestResponse,
         },
         request_manager::{AsAny, Request},
-        state::storage::{RangedManifest, SnapshotSyncCandidate},
+        state::storage::{
+            RangedManifest, SnapshotManifest, SnapshotSyncCandidate,
+            LVMT_MAX_MANIFEST_BYTES,
+        },
         Error, ProtocolConfiguration, SYNC_PROTO_V1, SYNC_PROTO_V3,
     },
 };
@@ -46,19 +49,33 @@ build_msg_with_request_id_impl! {
 impl Handleable for SnapshotManifestRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
         // TODO Handle the case where we cannot serve the snapshot
-        let snapshot_merkle_root;
-        let manifest = match RangedManifest::load(
-            &self.snapshot_to_sync,
-            self.start_chunk.clone(),
-            &ctx.manager.storage,
-            ctx.manager.protocol_config.chunk_size_byte,
-            ctx.manager.protocol_config.max_chunk_number_in_manifest,
-        ) {
-            Ok(Some((m, merkle_root))) => {
-                snapshot_merkle_root = merkle_root;
-                m
+        let loaded = match &self.snapshot_to_sync {
+            SnapshotSyncCandidate::LvmtSync { .. } => self
+                .load_lvmt_manifest(ctx)
+                .map(|m| (SnapshotManifest::Lvmt(m), Default::default())),
+            SnapshotSyncCandidate::FullSync { .. }
+                if ctx.manager.storage.is_lvmt() =>
+            {
+                None
             }
-            _ => {
+            SnapshotSyncCandidate::FullSync { .. } => {
+                match RangedManifest::load(
+                    &self.snapshot_to_sync,
+                    self.start_chunk.clone(),
+                    &ctx.manager.storage,
+                    ctx.manager.protocol_config.chunk_size_byte,
+                    ctx.manager.protocol_config.max_chunk_number_in_manifest,
+                ) {
+                    Ok(Some((m, merkle_root))) => {
+                        Some((SnapshotManifest::Ranged(m), merkle_root))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let (manifest, snapshot_merkle_root) = match loaded {
+            Some(loaded) => loaded,
+            None => {
                 // Return an empty response to indicate that we cannot serve the
                 // state
                 ctx.send_response(&SnapshotManifestResponse {
@@ -108,6 +125,44 @@ impl SnapshotManifestRequest {
             snapshot_to_sync: snapshot_sync_candidate,
             start_chunk,
             trusted_blame_block,
+        }
+    }
+
+    /// The encoded LVMT manifest of the requested snapshot, for the base the
+    /// receiver named. `None` if this node cannot serve it.
+    fn load_lvmt_manifest(&self, ctx: &Context) -> Option<Vec<u8>> {
+        let (snapshot_epoch_id, base) = match &self.snapshot_to_sync {
+            SnapshotSyncCandidate::LvmtSync {
+                snapshot_epoch_id,
+                base,
+                ..
+            } => (snapshot_epoch_id, *base),
+            _ => return None,
+        };
+        let engine = ctx.manager.storage.as_lvmt()?;
+        let export = match engine.snapshot_export(
+            snapshot_epoch_id,
+            base,
+            ctx.manager.protocol_config.chunk_size_byte as usize,
+        ) {
+            Ok(export) => export,
+            Err(e) => {
+                debug!(
+                    "cannot serve the LVMT snapshot {:?}: {}",
+                    self.snapshot_to_sync, e
+                );
+                return None;
+            }
+        };
+        match export.manifest_bytes(LVMT_MAX_MANIFEST_BYTES) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                warn!(
+                    "cannot serve the LVMT manifest of {:?}: {}",
+                    self.snapshot_to_sync, e
+                );
+                None
+            }
         }
     }
 

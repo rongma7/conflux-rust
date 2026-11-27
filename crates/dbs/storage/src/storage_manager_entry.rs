@@ -94,6 +94,12 @@ impl StorageManager {
 
     pub fn is_lvmt(&self) -> bool { self.mpt_specific.is_none() }
 
+    /// Returns the LVMT engine when that is what is running; `None` on MPT.
+    /// Used by the LVMT snapshot sync.
+    pub fn as_lvmt(&self) -> Option<&Arc<LvmtStorageEngine>> {
+        self.lvmt_specific.as_ref()
+    }
+
     /// Returns the MPT engine when that is what is running; `None` on LVMT.
     /// Used by paths that explicitly need the layered engine (snapshot
     /// sync, state export, operational tooling).
@@ -127,11 +133,15 @@ impl StorageManager {
         }
     }
 
-    /// MPT-only. No-ops on LVMT: LVMT does not stash the genesis hash for
-    /// the single-MPT replica path.
+    /// MPT: stashes the genesis hash for the single-MPT replica path. LVMT:
+    /// lets `state_root_at` answer for the genesis once its state is no
+    /// longer readable, after an import or a GC.
     pub fn notify_genesis_hash(&self, genesis_hash: EpochId) {
         if let Some(m) = &self.mpt_specific {
             m.notify_genesis_hash(genesis_hash);
+        }
+        if let Some(l) = &self.lvmt_specific {
+            l.notify_genesis_hash(genesis_hash);
         }
     }
 

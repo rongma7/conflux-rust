@@ -223,8 +223,8 @@ impl TransactionPool {
             config.packing_pool_degree,
         );
         let best_executed_state = Mutex::new(
-            Self::get_best_executed_state_by_epoch(&storage, genesis_hash)
-                .expect("The genesis state is guaranteed to exist."),
+            Self::get_initial_state(&storage, genesis_hash)
+                .expect("The initial state of the pool can be opened."),
         );
         TransactionPool {
             config,
@@ -1184,6 +1184,27 @@ impl TransactionPool {
             )?
             .unwrap();
         let state_db = StateDb::new_readonly(storage);
+        let state = State::new(state_db)?;
+        Ok(Arc::new(state))
+    }
+
+    /// The state the pool starts with, until consensus sets the best
+    /// executed one: the genesis state, or an empty one when the genesis
+    /// state is no longer readable (an LVMT store after an import or a GC).
+    fn get_initial_state(
+        storage: &Arc<dyn StorageEngine>, genesis_hash: EpochId,
+    ) -> StateDbResult<Arc<State>> {
+        let view = match storage.clone().open_state(
+            StorageVersion::Epoch(genesis_hash),
+            OpenOptions::new(),
+        )? {
+            Some(view) => view,
+            None => storage
+                .clone()
+                .open_state(StorageVersion::Empty, OpenOptions::new())?
+                .expect("the empty base is always open"),
+        };
+        let state_db = StateDb::new_readonly(view);
         let state = State::new(state_db)?;
         Ok(Arc::new(state))
     }

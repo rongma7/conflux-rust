@@ -17,9 +17,18 @@ pub enum SnapshotSyncCandidate {
     // Wire type_id 0 (OneStepSync) and 2 (IncSync) were never implemented and
     // have been deprecated and removed; `Decodable` rejects those ids. Do not
     // reuse them for a new variant.
+    /// type_id 1: the MPT snapshot of `snapshot_epoch_id`.
     FullSync {
         height: u64,
         snapshot_epoch_id: EpochId,
+    },
+    /// type_id 3: the LVMT snapshot of `snapshot_epoch_id`, for a receiver
+    /// whose historical tip is `base` (`None`: an empty receiver). The
+    /// sender only sends what changed above the base.
+    LvmtSync {
+        height: u64,
+        snapshot_epoch_id: EpochId,
+        base: Option<(EpochId, u64)>,
     },
 }
 
@@ -27,6 +36,7 @@ impl SnapshotSyncCandidate {
     fn to_type_id(&self) -> u8 {
         match self {
             SnapshotSyncCandidate::FullSync { .. } => 1,
+            SnapshotSyncCandidate::LvmtSync { .. } => 3,
         }
     }
 
@@ -34,8 +44,22 @@ impl SnapshotSyncCandidate {
         match self {
             SnapshotSyncCandidate::FullSync {
                 snapshot_epoch_id, ..
+            }
+            | SnapshotSyncCandidate::LvmtSync {
+                snapshot_epoch_id, ..
             } => snapshot_epoch_id,
         }
+    }
+
+    pub fn height(&self) -> u64 {
+        match self {
+            SnapshotSyncCandidate::FullSync { height, .. }
+            | SnapshotSyncCandidate::LvmtSync { height, .. } => *height,
+        }
+    }
+
+    pub fn is_lvmt(&self) -> bool {
+        matches!(self, SnapshotSyncCandidate::LvmtSync { .. })
     }
 }
 
@@ -51,6 +75,24 @@ impl Encodable for SnapshotSyncCandidate {
                     .append(height)
                     .append(snapshot_epoch_id);
             }
+            SnapshotSyncCandidate::LvmtSync {
+                height,
+                snapshot_epoch_id,
+                base,
+            } => {
+                s.begin_list(4)
+                    .append(&self.to_type_id())
+                    .append(height)
+                    .append(snapshot_epoch_id);
+                match base {
+                    Some((base_id, base_height)) => {
+                        s.begin_list(2).append(base_id).append(base_height);
+                    }
+                    None => {
+                        s.begin_list(0);
+                    }
+                }
+            }
         }
     }
 }
@@ -63,6 +105,23 @@ impl Decodable for SnapshotSyncCandidate {
                 height: rlp.val_at(1)?,
                 snapshot_epoch_id: rlp.val_at(2)?,
             }),
+            3 => {
+                let base = rlp.at(3)?;
+                let base = match base.item_count()? {
+                    0 => None,
+                    2 => Some((base.val_at(0)?, base.val_at(1)?)),
+                    _ => {
+                        return Err(DecoderError::Custom(
+                            "Invalid base of an LVMT snapshot candidate",
+                        ))
+                    }
+                };
+                Ok(SnapshotSyncCandidate::LvmtSync {
+                    height: rlp.val_at(1)?,
+                    snapshot_epoch_id: rlp.val_at(2)?,
+                    base,
+                })
+            }
             // type_id 0 (OneStepSync) and 2 (IncSync) were never implemented
             // and are deprecated: reject them so they can never
             // reach a handler. A peer that sends one is treated
@@ -74,6 +133,78 @@ impl Decodable for SnapshotSyncCandidate {
         }
     }
 }
+
+/// The largest encoded LVMT manifest or chunk sent: below the network's
+/// payload limit of 16 MiB, leaving room for the rest of the response.
+pub const LVMT_MAX_MANIFEST_BYTES: usize = 12 << 20;
+pub const LVMT_MAX_CHUNK_BYTES: usize = 12 << 20;
+
+/// Encodes `Ranged` as the RLP list the MPT wire format has always used, and
+/// `Lvmt` as a single RLP string of the opaque LVMT bytes, so that the MPT
+/// format is unchanged and a decoder tells the two apart by the item kind.
+macro_rules! ranged_or_lvmt_rlp {
+    ($name:ident, $ranged:ty) => {
+        impl Encodable for $name {
+            fn rlp_append(&self, s: &mut RlpStream) {
+                match self {
+                    $name::Ranged(ranged) => ranged.rlp_append(s),
+                    $name::Lvmt(bytes) => {
+                        s.append(bytes);
+                    }
+                }
+            }
+        }
+
+        impl Decodable for $name {
+            fn decode(rlp: &Rlp) -> Result<Self, DecoderError> {
+                if rlp.is_list() {
+                    Ok($name::Ranged(<$ranged>::decode(rlp)?))
+                } else {
+                    Ok($name::Lvmt(rlp.as_val()?))
+                }
+            }
+        }
+    };
+}
+
+/// The manifest of a snapshot as it crosses the network.
+#[derive(Clone)]
+pub enum SnapshotManifest {
+    Ranged(RangedManifest),
+    /// An encoded LVMT manifest.
+    Lvmt(Vec<u8>),
+}
+
+impl Default for SnapshotManifest {
+    fn default() -> Self { SnapshotManifest::Ranged(Default::default()) }
+}
+
+ranged_or_lvmt_rlp!(SnapshotManifest, RangedManifest);
+
+/// The id of a chunk as it crosses the network.
+#[derive(
+    Clone, Ord, PartialOrd, Eq, PartialEq, Debug, Hash, DeriveMallocSizeOf,
+)]
+pub enum SnapshotChunkId {
+    Ranged(ChunkKey),
+    /// An encoded LVMT chunk id, as listed in the manifest.
+    Lvmt(Vec<u8>),
+}
+
+ranged_or_lvmt_rlp!(SnapshotChunkId, ChunkKey);
+
+/// A chunk as it crosses the network.
+pub enum SnapshotChunk {
+    Ranged(Chunk),
+    /// An encoded LVMT chunk; empty when the peer cannot serve it.
+    Lvmt(Vec<u8>),
+}
+
+impl Default for SnapshotChunk {
+    fn default() -> Self { SnapshotChunk::Ranged(Default::default()) }
+}
+
+ranged_or_lvmt_rlp!(SnapshotChunk, Chunk);
 
 #[derive(
     Clone,
@@ -199,11 +330,7 @@ impl RangedManifest {
         snapshot_to_sync: &SnapshotSyncCandidate, start_key: Option<Vec<u8>>,
         storage_manager: &StorageManager, chunk_size: u64, max_chunks: usize,
     ) -> Result<Option<(RangedManifest, MerkleHash)>, Error> {
-        let snapshot_epoch_id = match snapshot_to_sync {
-            SnapshotSyncCandidate::FullSync {
-                snapshot_epoch_id, ..
-            } => snapshot_epoch_id,
-        };
+        let snapshot_epoch_id = snapshot_to_sync.get_snapshot_epoch_id();
         debug!(
             "begin to load manifest, snapshot_epoch_id = {:?}, start_key = {:?}",
             snapshot_epoch_id, start_key

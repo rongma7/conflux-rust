@@ -19,8 +19,9 @@ use cfx_storage2::{
         impls::kvdb_rocksdb::WrappedRocksDb, HistoricalTableName,
         PendingTableName,
     },
-    verify_lvmt_proof, LvmtProof, LvmtStorage, PendingCleanup, PendingSnapshot,
-    PreparedCommit,
+    verify_lvmt_proof, Applied, ExportPin, ImportSession, LvmtProof,
+    LvmtStorage, Manifest, ManifestHeader, PendingCleanup, PendingSnapshot,
+    PreparedCommit, SnapshotExport, SnapshotSyncError, StorageError,
 };
 pub use ethereum_types::H256;
 use once_cell::sync::Lazy;
@@ -54,12 +55,32 @@ pub enum Error {
     StateRootUncomputed,
     #[error("malformed LVMT proof: {0}")]
     MalformedProof(String),
+    /// The base of a snapshot is not the historical tip of the store.
+    #[error("snapshot base is not the historical tip: {0}")]
+    BaseIsNotTheTip(String),
+    /// The base of a snapshot is not an ancestor of the snapshot's commit:
+    /// the local history is on another fork.
+    #[error("snapshot base is not an ancestor of the snapshot's commit")]
+    BaseNotAncestor,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn backend_err<E: std::fmt::Debug>(e: E) -> Error {
     Error::Backend(format!("{:?}", e))
+}
+
+/// Like `backend_err`, keeping apart the snapshot errors the host acts on.
+fn snapshot_err(e: StorageError) -> Error {
+    match e {
+        StorageError::SnapshotSync(SnapshotSyncError::BaseNotAncestor) => {
+            Error::BaseNotAncestor
+        }
+        StorageError::SnapshotSync(
+            e @ SnapshotSyncError::BaseIsNotTheTip { .. },
+        ) => Error::BaseIsNotTheTip(e.to_string()),
+        e => backend_err(e),
+    }
 }
 
 type Backend = LvmtStorage<
@@ -406,13 +427,22 @@ impl LvmtStateManager {
         self: &Arc<Self>, parent_epoch_id: H256,
     ) -> Result<LvmtState> {
         // Warms the key_value_store's CurrentMap to the parent, so that
-        // subsequent gets hit the O(1) path.
-        self.backend
+        // subsequent gets hit the O(1) path. Only a pending commit can be
+        // checked out; right after an import the parent is the imported
+        // historical commit, and reads go the historical way.
+        if let Err(e) = self
+            .backend
             .read()
             .as_reader()
             .map_err(backend_err)?
             .checkout_current(parent_epoch_id)
-            .map_err(backend_err)?;
+        {
+            log::debug!(
+                "parent {:?} not checked out (not pending): {:?}",
+                parent_epoch_id,
+                e
+            );
+        }
         Ok(LvmtState {
             backend: self.backend.clone(),
             base_epoch_id: Some(parent_epoch_id),
@@ -469,6 +499,179 @@ impl LvmtStateManager {
             .as_reader()
             .map_err(backend_err)?
             .is_newer_than_pending_root(height))
+    }
+}
+
+/// The scalars of an encoded snapshot manifest the host checks against
+/// consensus before trusting the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotManifestHeader {
+    pub commit_id: H256,
+    pub height: u64,
+    pub state_root: H256,
+    /// The receiver's historical tip the snapshot goes on top of; `None` for
+    /// an empty store.
+    pub base: Option<(H256, u64)>,
+}
+
+impl SnapshotManifestHeader {
+    /// Decodes the header of an encoded manifest, and the ids of its chunks.
+    pub fn decode(manifest: &[u8]) -> Result<(Self, Vec<Vec<u8>>)> {
+        let header = ManifestHeader::from_manifest_bytes(manifest)
+            .map_err(backend_err)?;
+        let manifest = Manifest::from_bytes(manifest).map_err(backend_err)?;
+        Ok((
+            Self {
+                commit_id: header.commit_id,
+                height: header.height,
+                state_root: header.state_root,
+                base: manifest.base,
+            },
+            manifest.chunk_id_bytes(),
+        ))
+    }
+}
+
+/// The snapshot of one commit as served to peers, see
+/// [`LvmtStateManager::prepare_snapshot`]. While it lives, historical GC
+/// keeps the commit readable.
+pub struct LvmtSnapshotExport {
+    backend: Arc<RwLock<Backend>>,
+    export: SnapshotExport,
+    _pin: ExportPin,
+}
+
+impl LvmtSnapshotExport {
+    pub fn manifest_bytes(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        self.export.manifest_bytes(max_bytes).map_err(backend_err)
+    }
+
+    pub fn load_chunk(
+        &self, chunk_id: &[u8], max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let guard = self.backend.read();
+        let reader = guard.as_reader().map_err(backend_err)?;
+        self.export
+            .load_chunk(&reader, chunk_id, max_bytes)
+            .map_err(backend_err)
+    }
+}
+
+/// What applying one chunk of an import did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkApplied {
+    Accepted,
+    /// A data chunk whose anchor chunks are not all applied yet: nothing was
+    /// kept, apply the same bytes again later.
+    Deferred,
+    AlreadyApplied,
+}
+
+/// An import of a snapshot being written, see
+/// [`LvmtStateManager::begin_import`].
+pub struct LvmtImport {
+    backend: Arc<RwLock<Backend>>,
+    session: ImportSession,
+}
+
+impl LvmtImport {
+    /// Verifies and writes one encoded chunk.
+    pub fn apply_chunk(&mut self, chunk: &[u8]) -> Result<ChunkApplied> {
+        let guard = self.backend.read();
+        let applied = self
+            .session
+            .apply_chunk(&*guard, chunk, &AMT)
+            .map_err(backend_err)?;
+        Ok(match applied {
+            Applied::Accepted => ChunkApplied::Accepted,
+            Applied::Deferred => ChunkApplied::Deferred,
+            Applied::AlreadyApplied => ChunkApplied::AlreadyApplied,
+        })
+    }
+
+    pub fn missing_chunks(&self) -> usize { self.session.missing_chunks() }
+
+    /// Makes the imported commit readable once every chunk is applied, drops
+    /// the pending part and reopens the store on the commit.
+    pub fn finalize(self) -> Result<H256> {
+        let mut guard = self.backend.write();
+        self.session.finalize(&mut *guard).map_err(backend_err)
+    }
+
+    /// Takes the store back to the base of the import.
+    pub fn abort(self) -> Result<()> {
+        let mut guard = self.backend.write();
+        self.session.abort(&mut *guard).map_err(backend_err)
+    }
+}
+
+impl LvmtStateManager {
+    /// The historical tip `(commit, height)`, or `None` without historical
+    /// commits. An import goes on top of it.
+    pub fn historical_tip(&self) -> Result<Option<(H256, u64)>> {
+        self.backend
+            .read()
+            .as_reader()
+            .map_err(backend_err)?
+            .historical_tip()
+            .map_err(backend_err)
+    }
+
+    /// Plans the snapshot of `commit` for a receiver whose historical tip is
+    /// `base` (`None`: an empty receiver), with chunks of at most
+    /// `max_chunk_bytes`.
+    pub fn prepare_snapshot(
+        &self, commit: H256, base: Option<(H256, u64)>, max_chunk_bytes: usize,
+    ) -> Result<LvmtSnapshotExport> {
+        let guard = self.backend.read();
+        let reader = guard.as_reader().map_err(backend_err)?;
+        let export = reader
+            .prepare_snapshot_with_base(commit, base, max_chunk_bytes)
+            .map_err(snapshot_err)?;
+        let pin = guard.pin_export(export.header().height);
+        Ok(LvmtSnapshotExport {
+            backend: self.backend.clone(),
+            export,
+            _pin: pin,
+        })
+    }
+
+    /// Starts importing the snapshot of an encoded manifest on top of the
+    /// historical tip. Fails with [`Error::BaseIsNotTheTip`] or
+    /// [`Error::BaseNotAncestor`] when the manifest does not fit the store.
+    pub fn begin_import(&self, manifest: &[u8]) -> Result<LvmtImport> {
+        let mut guard = self.backend.write();
+        let session =
+            guard.begin_import(manifest, &AMT).map_err(snapshot_err)?;
+        Ok(LvmtImport {
+            backend: self.backend.clone(),
+            session,
+        })
+    }
+
+    /// Removes an unfinished import, going back to its base.
+    pub fn abort_import(&self) -> Result<bool> {
+        self.backend.write().abort_import().map_err(backend_err)
+    }
+
+    /// Truncates the historical part to `height`, dropping everything above
+    /// it, the pending part included. The state at `height` must be readable.
+    pub fn truncate_history(&self, height: u64) -> Result<()> {
+        self.backend
+            .write()
+            .truncate_history(height)
+            .map_err(backend_err)
+    }
+
+    /// Raises the lowest readable height to `floor`, lowered to the
+    /// historical tip and to the lowest exported height; returns the floor
+    /// applied.
+    pub fn gc_history(&self, floor: u64) -> Result<u64> {
+        self.backend.write().gc_history(floor).map_err(backend_err)
+    }
+
+    pub fn history_floor(&self) -> Result<u64> {
+        self.backend.read().history_floor().map_err(backend_err)
     }
 }
 

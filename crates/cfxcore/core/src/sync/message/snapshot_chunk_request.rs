@@ -13,7 +13,10 @@ use crate::{
             SnapshotChunkResponse,
         },
         request_manager::{AsAny, Request},
-        state::storage::{Chunk, ChunkKey, SnapshotSyncCandidate},
+        state::storage::{
+            Chunk, SnapshotChunk, SnapshotChunkId, SnapshotSyncCandidate,
+            LVMT_MAX_CHUNK_BYTES,
+        },
         Error, ProtocolConfiguration, SYNC_PROTO_V1, SYNC_PROTO_V3,
     },
 };
@@ -29,7 +32,7 @@ pub struct SnapshotChunkRequest {
     // because request_id is set per message when the request is sent.
     pub request_id: u64,
     pub snapshot_to_sync: SnapshotSyncCandidate,
-    pub chunk_key: ChunkKey,
+    pub chunk_key: SnapshotChunkId,
 }
 
 build_msg_with_request_id_impl! {
@@ -39,7 +42,8 @@ build_msg_with_request_id_impl! {
 
 impl SnapshotChunkRequest {
     pub fn new(
-        snapshot_sync_candidate: SnapshotSyncCandidate, chunk_key: ChunkKey,
+        snapshot_sync_candidate: SnapshotSyncCandidate,
+        chunk_key: SnapshotChunkId,
     ) -> Self {
         SnapshotChunkRequest {
             request_id: 0,
@@ -51,26 +55,79 @@ impl SnapshotChunkRequest {
 
 impl Handleable for SnapshotChunkRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
-        let snapshot_epoch_id = match &self.snapshot_to_sync {
-            SnapshotSyncCandidate::FullSync {
-                snapshot_epoch_id, ..
-            } => snapshot_epoch_id,
-        };
-        let chunk = match Chunk::load(
-            snapshot_epoch_id,
-            &self.chunk_key,
-            &ctx.manager.storage,
-            ctx.manager.protocol_config.chunk_size_byte * 2,
-        ) {
-            Ok(Some(chunk)) => chunk,
-            Err(r) => return Err(r),
-            _ => Chunk::default(),
+        let chunk = match (&self.snapshot_to_sync, &self.chunk_key) {
+            (
+                SnapshotSyncCandidate::FullSync {
+                    snapshot_epoch_id, ..
+                },
+                SnapshotChunkId::Ranged(chunk_key),
+            ) if !ctx.manager.storage.is_lvmt() => {
+                match Chunk::load(
+                    snapshot_epoch_id,
+                    chunk_key,
+                    &ctx.manager.storage,
+                    ctx.manager.protocol_config.chunk_size_byte * 2,
+                ) {
+                    Ok(Some(chunk)) => SnapshotChunk::Ranged(chunk),
+                    Err(r) => return Err(r),
+                    _ => SnapshotChunk::default(),
+                }
+            }
+            (
+                SnapshotSyncCandidate::LvmtSync { .. },
+                SnapshotChunkId::Lvmt(chunk_id),
+            ) => SnapshotChunk::Lvmt(
+                self.load_lvmt_chunk(ctx, chunk_id).unwrap_or_default(),
+            ),
+            _ => {
+                debug!(
+                    "cannot serve chunk {:?} of {:?}",
+                    self.chunk_key, self.snapshot_to_sync
+                );
+                SnapshotChunk::default()
+            }
         };
 
         ctx.send_response(&SnapshotChunkResponse {
             request_id: self.request_id,
             chunk,
         })
+    }
+}
+
+impl SnapshotChunkRequest {
+    /// The encoded LVMT chunk, or `None` if this node cannot serve it.
+    fn load_lvmt_chunk(
+        &self, ctx: &Context, chunk_id: &[u8],
+    ) -> Option<Vec<u8>> {
+        let (snapshot_epoch_id, base) = match &self.snapshot_to_sync {
+            SnapshotSyncCandidate::LvmtSync {
+                snapshot_epoch_id,
+                base,
+                ..
+            } => (snapshot_epoch_id, *base),
+            _ => return None,
+        };
+        let engine = ctx.manager.storage.as_lvmt()?;
+        let loaded = engine
+            .snapshot_export(
+                snapshot_epoch_id,
+                base,
+                ctx.manager.protocol_config.chunk_size_byte as usize,
+            )
+            .and_then(|export| {
+                export.load_chunk(chunk_id, LVMT_MAX_CHUNK_BYTES)
+            });
+        match loaded {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                debug!(
+                    "cannot serve an LVMT chunk of {:?}: {}",
+                    self.snapshot_to_sync, e
+                );
+                None
+            }
+        }
     }
 }
 

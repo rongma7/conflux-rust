@@ -5,10 +5,7 @@ import time
 import random
 sys.path.insert(1, os.path.dirname(sys.path[0]))
 
-if (os.environ.get("USE_LVMT_STORAGE", "").lower() in ("1", "true", "yes") and "--print-test-params" not in sys.argv):
-    # MPT snapshot catch-up sync does not apply under LVMT.
-    print("Skipping sync_checkpoint_test under USE_LVMT_STORAGE", flush=True)
-    sys.exit(0)
+USE_LVMT = os.environ.get("USE_LVMT_STORAGE", "").lower() in ("1", "true", "yes")
 
 from test_framework.test_framework import ConfluxTestFramework
 from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
@@ -200,14 +197,17 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # node refuses here while the archive node, which has the parent
         # snapshot and hence a real intermediate layer, answers normally.
         for epoch in range(snapshot_epoch + 1, snapshot_epoch + snapshot_epoch_count + 1):
-            archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(epoch))
-            assert archive_root["intermediate"] is not None, \
-                "archive node has no intermediate layer for the contract at epoch {}".format(epoch)
-            try:
-                full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(epoch))
-                raise AssertionError("should not answer a node merkle query for epoch {}".format(epoch))
-            except ReceivedErrorResponseError as e:
-                assert "freshly synced snapshot" in e.response.message, e.response.message
+            # LVMT has no layered state, so there are no layer roots to ask
+            # for; only the values below are checked.
+            if not USE_LVMT:
+                archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(epoch))
+                assert archive_root["intermediate"] is not None, \
+                    "archive node has no intermediate layer for the contract at epoch {}".format(epoch)
+                try:
+                    full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(epoch))
+                    raise AssertionError("should not answer a node merkle query for epoch {}".format(epoch))
+                except ReceivedErrorResponseError as e:
+                    assert "freshly synced snapshot" in e.response.message, e.response.message
             # The values are served from the merged snapshot all the same, so
             # the blank intermediate layer is not a blank base: an epoch rolled
             # onto the empty genesis snapshot would answer None here.
@@ -224,10 +224,11 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # the snapshot layer it reports is the merged one, which is the same
         # image the archive node built by executing every epoch.
         next_period_epoch = snapshot_epoch + snapshot_epoch_count + 1
-        full_root = full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(next_period_epoch))
-        archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(next_period_epoch))
-        assert full_root["snapshot"] is not None
-        assert_equal(full_root["snapshot"], archive_root["snapshot"])
+        if not USE_LVMT:
+            full_root = full_node_client.get_storage_root(contract_addr, full_node_client.EPOCH_NUM(next_period_epoch))
+            archive_root = archive_node_client.get_storage_root(contract_addr, archive_node_client.EPOCH_NUM(next_period_epoch))
+            assert full_root["snapshot"] is not None
+            assert_equal(full_root["snapshot"], archive_root["snapshot"])
 
         # There should be states after checkpoint
         idx = 0

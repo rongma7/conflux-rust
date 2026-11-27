@@ -82,9 +82,191 @@ pub struct LvmtStorageEngine {
     /// commit. See `工作总结/T3-step2-lvmt-alignment-draft-2026-11-24.md`
     /// §3 direction A.
     pending_retention_commits: u64,
+    /// The snapshots served to peers, most recently used last. A snapshot
+    /// depends on the commit and on the receiver's base, so both are the
+    /// key; preparing one reads every item of the commit, so the last few
+    /// are kept.
+    exports: Mutex<Vec<(ExportKey, Arc<LvmtExport>)>>,
+    /// The genesis hash, and the genesis root computed by
+    /// `preview_genesis_root` at startup. After an import or a GC the
+    /// genesis state may no longer be readable; its root is still needed.
+    genesis: Mutex<(Option<EpochId>, Option<StateRoot>)>,
+}
+
+/// A snapshot served to peers: the commit, the receiver's base and the chunk
+/// size budget.
+type ExportKey = (EpochId, Option<(EpochId, u64)>, usize);
+
+/// The number of snapshots kept prepared for serving.
+const MAX_KEPT_EXPORTS: usize = 4;
+
+/// The scalars of an LVMT snapshot manifest, and the ids of its chunks.
+#[derive(Clone, Debug)]
+pub struct LvmtManifestInfo {
+    pub commit: EpochId,
+    pub height: u64,
+    /// The LVMT state root of the commit: the hash `StateRoot::genesis`
+    /// carries for an LVMT state.
+    pub state_root: MerkleHash,
+    /// The receiver's historical tip the snapshot goes on top of.
+    pub base: Option<(EpochId, u64)>,
+    pub chunk_ids: Vec<Vec<u8>>,
+}
+
+impl LvmtManifestInfo {
+    pub fn decode(manifest: &[u8]) -> Result<Self> {
+        let (header, chunk_ids) =
+            storage2::SnapshotManifestHeader::decode(manifest)
+                .map_err(backend_to_storage_err)?;
+        Ok(Self {
+            commit: s2_to_epoch(header.commit_id),
+            height: header.height,
+            state_root: s2_to_merkle(header.state_root),
+            base: header.base.map(|(c, h)| (s2_to_epoch(c), h)),
+            chunk_ids,
+        })
+    }
+}
+
+/// Why the store refused to start an import.
+#[derive(Debug)]
+pub enum LvmtImportRefused {
+    /// The base of the manifest is not the historical tip of the store, e.g.
+    /// the tip moved since the request.
+    BaseIsNotTheTip(String),
+    /// The historical tip is not an ancestor of the snapshot's commit: the
+    /// local history is on another fork. Truncate to the common ancestor and
+    /// request again.
+    BaseNotAncestor,
+    Failed(Error),
+}
+
+/// The snapshot of a commit as served to peers. While it lives, historical
+/// GC keeps the commit readable.
+pub struct LvmtExport(storage2::LvmtSnapshotExport);
+
+impl LvmtExport {
+    pub fn manifest_bytes(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        self.0
+            .manifest_bytes(max_bytes)
+            .map_err(backend_to_storage_err)
+    }
+
+    pub fn load_chunk(
+        &self, chunk_id: &[u8], max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.0
+            .load_chunk(chunk_id, max_bytes)
+            .map_err(backend_to_storage_err)
+    }
+}
+
+/// What applying one chunk did.
+pub use storage2::ChunkApplied as LvmtChunkApplied;
+
+/// An import being written; see `LvmtStorageEngine::begin_import`.
+pub struct LvmtImportSession(storage2::LvmtImport);
+
+impl LvmtImportSession {
+    pub fn apply_chunk(&mut self, chunk: &[u8]) -> Result<LvmtChunkApplied> {
+        self.0.apply_chunk(chunk).map_err(backend_to_storage_err)
+    }
+
+    pub fn missing_chunks(&self) -> usize { self.0.missing_chunks() }
+
+    /// Makes the imported commit readable and reopens the store on it, the
+    /// pending part dropped.
+    pub fn finalize(self) -> Result<EpochId> {
+        self.0
+            .finalize()
+            .map(s2_to_epoch)
+            .map_err(backend_to_storage_err)
+    }
+
+    /// Takes the store back to the base of the import.
+    pub fn abort(self) -> Result<()> {
+        self.0.abort().map_err(backend_to_storage_err)
+    }
 }
 
 impl LvmtStorageEngine {
+    /// The historical tip `(commit, height)`: the base an import goes on top
+    /// of. `None` without historical commits.
+    pub fn historical_tip(&self) -> Result<Option<(EpochId, u64)>> {
+        Ok(self
+            .manager
+            .historical_tip()
+            .map_err(backend_to_storage_err)?
+            .map(|(c, h)| (s2_to_epoch(c), h)))
+    }
+
+    /// The snapshot of `commit` for a receiver whose historical tip is
+    /// `base`, prepared on first use and kept for the next requests.
+    pub fn snapshot_export(
+        &self, commit: &EpochId, base: Option<(EpochId, u64)>,
+        max_chunk_bytes: usize,
+    ) -> Result<Arc<LvmtExport>> {
+        let key = (*commit, base, max_chunk_bytes);
+        {
+            let mut exports = self.exports.lock();
+            if let Some(i) = exports.iter().position(|(k, _)| *k == key) {
+                let entry = exports.remove(i);
+                let export = entry.1.clone();
+                exports.push(entry);
+                return Ok(export);
+            }
+        }
+        // Prepared without the lock held: it reads every item of the commit
+        // (or of what changed above the base).
+        info!(
+            "LVMT: preparing the snapshot of {:?} for base {:?}",
+            commit, base
+        );
+        let export = Arc::new(LvmtExport(
+            self.manager
+                .prepare_snapshot(
+                    epoch_to_s2(commit),
+                    base.map(|(c, h)| (epoch_to_s2(&c), h)),
+                    max_chunk_bytes,
+                )
+                .map_err(backend_to_storage_err)?,
+        ));
+        let mut exports = self.exports.lock();
+        if exports.len() >= MAX_KEPT_EXPORTS {
+            exports.remove(0);
+        }
+        exports.push((key, export.clone()));
+        Ok(export)
+    }
+
+    /// Starts importing the snapshot of an encoded manifest on top of the
+    /// historical tip. Chunks are written as they are applied; until
+    /// `finalize`, a stop takes the store back to the tip.
+    pub fn begin_import(
+        &self, manifest: &[u8],
+    ) -> std::result::Result<LvmtImportSession, LvmtImportRefused> {
+        match self.manager.begin_import(manifest) {
+            Ok(import) => Ok(LvmtImportSession(import)),
+            Err(storage2::Error::BaseIsNotTheTip(msg)) => {
+                Err(LvmtImportRefused::BaseIsNotTheTip(msg))
+            }
+            Err(storage2::Error::BaseNotAncestor) => {
+                Err(LvmtImportRefused::BaseNotAncestor)
+            }
+            Err(e) => Err(LvmtImportRefused::Failed(backend_to_storage_err(e))),
+        }
+    }
+
+    /// Truncates the historical part to `height`, dropping everything above
+    /// it. The state at `height` must be readable.
+    pub fn truncate_history(&self, height: u64) -> Result<()> {
+        info!("LVMT: truncating the history to height {}", height);
+        self.exports.lock().clear();
+        self.manager
+            .truncate_history(height)
+            .map_err(backend_to_storage_err)
+    }
+
     pub fn new(conf: StorageConfiguration) -> Result<Self> {
         let historical = conf.path_storage_dir.join("lvmt_historical");
         let pending = conf.path_storage_dir.join("lvmt_pending");
@@ -122,6 +304,8 @@ impl LvmtStorageEngine {
             maintenance_lock: Mutex::new(()),
             proof_rpc_pool,
             pending_retention_commits,
+            exports: Mutex::new(Vec::new()),
+            genesis: Mutex::new((None, None)),
         })
     }
 
@@ -152,7 +336,8 @@ impl LvmtStorageEngine {
 
     /// Looks up the state root stored for a given epoch, with the aux info
     /// placeholder slots the on-wire row demands. `Ok(None)` when the epoch
-    /// is not committed here.
+    /// is not readable here, except for the genesis, whose root computed at
+    /// startup is returned.
     pub fn state_root_at(
         &self, epoch: &EpochId,
     ) -> Result<Option<StateRootWithAuxInfo>> {
@@ -160,14 +345,29 @@ impl LvmtStorageEngine {
             .manager
             .open_state_at_epoch(epoch_to_s2(epoch))
             .map_err(backend_to_storage_err)?;
-        Ok(state
-            .and_then(|s| s.cached_state_root())
-            .map(|root| StateRootWithAuxInfo::from_state_root(lvmt_root(root))))
+        let root = match state.and_then(|s| s.cached_state_root()) {
+            Some(root) => Some(lvmt_root(root)),
+            None => match &*self.genesis.lock() {
+                (Some(genesis), root) if genesis == epoch => root.clone(),
+                _ => None,
+            },
+        };
+        Ok(root.map(StateRootWithAuxInfo::from_state_root))
+    }
+
+    /// Records the genesis hash, so that `state_root_at` answers for the
+    /// genesis once its state is not readable.
+    pub fn notify_genesis_hash(&self, genesis_hash: EpochId) {
+        self.genesis.lock().0 = Some(genesis_hash);
     }
 }
 
 fn epoch_to_s2(id: &EpochId) -> storage2::H256 {
     storage2::H256::from_slice(id.as_bytes())
+}
+
+fn s2_to_epoch(h: storage2::H256) -> EpochId {
+    EpochId::from_slice(h.as_bytes())
 }
 
 fn s2_to_merkle(h: storage2::H256) -> MerkleHash {
@@ -249,7 +449,9 @@ impl StorageEngine for LvmtStorageEngine {
         }
         let root =
             state.compute_state_root().map_err(backend_to_storage_err)?;
-        Ok(lvmt_root(root))
+        let root = lvmt_root(root);
+        self.genesis.lock().1 = Some(root.clone());
+        Ok(root)
     }
 
     fn usable_as_base(&self, base: &EpochId) -> Result<bool> {
@@ -324,6 +526,28 @@ impl StorageEngine for LvmtStorageEngine {
                 confirmed_height, self.pending_retention_commits, target_height,
             );
             return 0;
+        }
+        // After an import (or a truncation) the pending part starts right
+        // above the historical tip, which can be above the target for a
+        // while: nothing to migrate until the target passes it.
+        match self.manager.historical_tip() {
+            Ok(Some((_, tip_height))) if target_height <= tip_height => {
+                debug!(
+                    "LVMT notify_state_confirmed: target {} not above the \
+                     historical tip {}, skipping maintenance",
+                    target_height, tip_height
+                );
+                return 0;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    "LVMT notify_state_confirmed({}, target {}): historical tip \
+                     lookup failed: {:?}; maintenance failed",
+                    confirmed_height, target_height, e
+                );
+                return 0;
+            }
         }
         let pivot_hash = match view.pivot_hash_at_height(target_height) {
             Ok(hash) => hash,

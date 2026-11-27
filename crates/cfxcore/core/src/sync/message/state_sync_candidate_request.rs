@@ -13,6 +13,7 @@ use crate::{
         Error, ProtocolConfiguration, SYNC_PROTO_V1, SYNC_PROTO_V3,
     },
 };
+use cfx_storage::StorageEngine;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use network::service::ProtocolVersion;
 use rlp::Encodable;
@@ -34,39 +35,9 @@ impl Handleable for StateSyncCandidateRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
         let mut supported_candidates =
             Vec::with_capacity(self.candidates.len());
-        let storage_manager = ctx.manager.storage.get_storage_manager();
         for candidate in self.candidates {
-            match candidate {
-                SnapshotSyncCandidate::FullSync {
-                    height,
-                    snapshot_epoch_id,
-                } => {
-                    match storage_manager
-                        .get_snapshot_info_at_epoch(&snapshot_epoch_id)
-                    {
-                        Some(snapshot_info) => {
-                            if snapshot_info.height == height {
-                                supported_candidates.push(
-                                    SnapshotSyncCandidate::FullSync {
-                                        height,
-                                        snapshot_epoch_id,
-                                    },
-                                );
-                            } else {
-                                warn!(
-                                    "Invalid SnapshotSyncCandidate, height unmatch: get {:?}, \
-                                    local_height of the snapshot is {}",
-                                    candidate, snapshot_info.height);
-                            }
-                        }
-                        None => {
-                            debug!(
-                                "Requested snapshot not exist: {:?}",
-                                candidate
-                            );
-                        }
-                    }
-                }
+            if supports_candidate(ctx, &candidate) {
+                supported_candidates.push(candidate);
             }
         }
         ctx.send_response(&StateSyncCandidateResponse {
@@ -75,6 +46,92 @@ impl Handleable for StateSyncCandidateRequest {
         })?;
 
         Ok(())
+    }
+}
+
+/// Whether this node can serve `candidate`. Each storage backend serves only
+/// its own kind of snapshot.
+fn supports_candidate(
+    ctx: &Context, candidate: &SnapshotSyncCandidate,
+) -> bool {
+    let storage = &ctx.manager.storage;
+    match candidate {
+        SnapshotSyncCandidate::FullSync {
+            height,
+            snapshot_epoch_id,
+        } => {
+            if storage.is_lvmt() {
+                debug!(
+                    "MPT snapshot requested from an LVMT node: {:?}",
+                    candidate
+                );
+                return false;
+            }
+            match storage
+                .get_storage_manager()
+                .get_snapshot_info_at_epoch(snapshot_epoch_id)
+            {
+                Some(snapshot_info) => {
+                    if snapshot_info.height == *height {
+                        true
+                    } else {
+                        warn!(
+                            "Invalid SnapshotSyncCandidate, height unmatch: get {:?}, \
+                            local_height of the snapshot is {}",
+                            candidate, snapshot_info.height);
+                        false
+                    }
+                }
+                None => {
+                    debug!("Requested snapshot not exist: {:?}", candidate);
+                    false
+                }
+            }
+        }
+        SnapshotSyncCandidate::LvmtSync {
+            height,
+            snapshot_epoch_id,
+            ..
+        } => {
+            if !storage.is_lvmt() {
+                debug!(
+                    "LVMT snapshot requested from an MPT node: {:?}",
+                    candidate
+                );
+                return false;
+            }
+            let local_height = ctx
+                .manager
+                .graph
+                .data_man
+                .block_header_by_hash(snapshot_epoch_id)
+                .map(|header| header.height());
+            if local_height != Some(*height) {
+                debug!(
+                    "Requested LVMT snapshot not on this node's chain: {:?}, \
+                     local height {:?}",
+                    candidate, local_height
+                );
+                return false;
+            }
+            match storage.usable_as_base(snapshot_epoch_id) {
+                Ok(true) => true,
+                Ok(false) => {
+                    debug!(
+                        "Requested LVMT state not on this node: {:?}",
+                        candidate
+                    );
+                    false
+                }
+                Err(e) => {
+                    warn!(
+                        "failed to look up the LVMT state of {:?}: {}",
+                        candidate, e
+                    );
+                    false
+                }
+            }
+        }
     }
 }
 

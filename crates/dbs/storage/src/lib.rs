@@ -248,7 +248,12 @@ pub use self::impls::merkle_patricia_trie::simple_mpt::*;
 // The concrete engine type and the entry points its adapter modules use.
 pub use self::{
     impls::{
-        delta_mpt::DeltaMptIterator, snapshot_sync::FullSyncVerifier,
+        delta_mpt::DeltaMptIterator,
+        lvmt_engine::{
+            LvmtChunkApplied, LvmtExport, LvmtImportRefused, LvmtImportSession,
+            LvmtManifestInfo, LvmtStorageEngine,
+        },
+        snapshot_sync::FullSyncVerifier,
         state_export::StateExport,
         storage_db::snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
     },

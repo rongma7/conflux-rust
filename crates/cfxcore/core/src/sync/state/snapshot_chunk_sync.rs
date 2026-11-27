@@ -10,23 +10,27 @@ use crate::sync::{
     },
     state::{
         state_sync_candidate::state_sync_candidate_manager::StateSyncCandidateManager,
-        state_sync_chunk::snapshot_chunk_manager::{
-            SnapshotChunkConfig, SnapshotChunkManager,
+        state_sync_chunk::{
+            lvmt_chunk_manager::LvmtChunkManager,
+            snapshot_chunk_manager::{
+                SnapshotChunkConfig, SnapshotChunkManager,
+            },
         },
         state_sync_manifest::snapshot_manifest_manager::{
-            RelatedData, SnapshotManifestConfig, SnapshotManifestManager,
+            LvmtManifestOutcome, RelatedData, SnapshotManifestConfig,
+            SnapshotManifestManager,
         },
-        storage::{Chunk, ChunkKey, SnapshotSyncCandidate},
+        storage::{SnapshotChunk, SnapshotChunkId, SnapshotSyncCandidate},
     },
     synchronization_state::PeerFilter,
     SynchronizationProtocolHandler,
 };
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
-use cfx_storage::Result as StorageResult;
+use cfx_storage::{Result as StorageResult, StorageEngine};
 use cfx_types::H256;
 use network::{node_table::NodeId, NetworkContext};
 use parking_lot::RwLock;
-use primitives::EpochId;
+use primitives::{EpochId, EpochNumber};
 use std::{
     collections::HashSet,
     fmt::{Debug, Formatter},
@@ -71,6 +75,60 @@ impl Debug for Status {
     }
 }
 
+/// The download of the chunks of one snapshot: an MPT snapshot restored
+/// once all chunks are in, or an LVMT snapshot whose chunks the storage
+/// engine applies as they come.
+enum ChunkDownload {
+    Mpt(SnapshotChunkManager),
+    Lvmt(LvmtChunkManager),
+}
+
+impl ChunkDownload {
+    fn snapshot_candidate(&self) -> &SnapshotSyncCandidate {
+        match self {
+            ChunkDownload::Mpt(m) => &m.snapshot_candidate,
+            ChunkDownload::Lvmt(m) => &m.snapshot_candidate,
+        }
+    }
+
+    fn set_active_peers(&mut self, peers: HashSet<NodeId>) {
+        match self {
+            ChunkDownload::Mpt(m) => m.set_active_peers(peers),
+            ChunkDownload::Lvmt(m) => m.set_active_peers(peers),
+        }
+    }
+
+    fn is_inactive(&self) -> bool {
+        match self {
+            ChunkDownload::Mpt(m) => m.is_inactive(),
+            ChunkDownload::Lvmt(m) => m.is_inactive(),
+        }
+    }
+
+    fn on_peer_disconnected(&mut self, peer: &NodeId) {
+        match self {
+            ChunkDownload::Mpt(m) => m.on_peer_disconnected(peer),
+            ChunkDownload::Lvmt(m) => m.on_peer_disconnected(peer),
+        }
+    }
+
+    fn check_timeout(&mut self, ctx: &Context) -> bool {
+        match self {
+            ChunkDownload::Mpt(m) => m.check_timeout(ctx),
+            ChunkDownload::Lvmt(m) => m.check_timeout(ctx),
+        }
+    }
+}
+
+impl Debug for ChunkDownload {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        match self {
+            ChunkDownload::Mpt(m) => m.fmt(f),
+            ChunkDownload::Lvmt(m) => m.fmt(f),
+        }
+    }
+}
+
 // Only FullSync is supported. OneStepSync / IncSync were never implemented,
 // are deprecated, and rejected at decode (see `SnapshotSyncCandidate`).
 struct Inner {
@@ -78,7 +136,7 @@ struct Inner {
 
     sync_candidate_manager: StateSyncCandidateManager,
     // Initialized after we receive a valid manifest.
-    chunk_manager: Option<SnapshotChunkManager>,
+    chunk_manager: Option<ChunkDownload>,
     manifest_manager: Option<SnapshotManifestManager>,
 
     related_data: Option<RelatedData>,
@@ -108,7 +166,7 @@ impl Inner {
         manifest_config: SnapshotManifestConfig,
     ) {
         if let Some(chunk_manager) = &mut self.chunk_manager {
-            if chunk_manager.snapshot_candidate == sync_candidate {
+            if *chunk_manager.snapshot_candidate() == sync_candidate {
                 // TODO If the chunk manager does not make progress for a long
                 // time, we should also resync the manifest,
                 // because the manifest might be valid but also
@@ -220,29 +278,69 @@ impl SnapshotChunkSync {
             let r = manifest_manager
                 .handle_snapshot_manifest_response(ctx, response, request)?;
             if let Some(related_data) = r {
-                // Build into a local first: if `new_and_start` fails, setting
-                // status to `DownloadingChunks` before it would leave
-                // `chunk_manager == None` and panic the next `update_status`.
-                let chunk_manager = SnapshotChunkManager::new_and_start(
-                    ctx,
-                    manifest_manager.snapshot_candidate.clone(),
-                    related_data.snapshot_info.clone(),
-                    related_data.parent_snapshot_info.clone(),
-                    manifest_manager.chunk_boundaries.clone(),
-                    manifest_manager.chunk_boundary_proofs.clone(),
-                    manifest_manager.active_peers.clone(),
-                    self.config.chunk_config(),
-                    // This triplet becomes the synced epoch's state index
-                    // entry; its delta root is the next snapshot's
-                    // intermediate_delta_root.
-                    related_data
-                        .true_state_root_by_blame_info
-                        .state_root
-                        .clone(),
-                )?;
-                inner.status = Status::DownloadingChunks(Instant::now());
-                inner.chunk_manager = Some(chunk_manager);
-                inner.related_data = Some(related_data);
+                let chunk_manager = match manifest_manager.lvmt_outcome.take() {
+                    None => {
+                        // Build into a local first: if `new_and_start` fails,
+                        // setting status to `DownloadingChunks` before it
+                        // would leave `chunk_manager == None` and panic the
+                        // next `update_status`.
+                        Some(ChunkDownload::Mpt(
+                            SnapshotChunkManager::new_and_start(
+                                ctx,
+                                manifest_manager.snapshot_candidate.clone(),
+                                related_data.snapshot_info.clone(),
+                                related_data.parent_snapshot_info.clone(),
+                                manifest_manager.chunk_boundaries.clone(),
+                                manifest_manager.chunk_boundary_proofs.clone(),
+                                manifest_manager.active_peers.clone(),
+                                self.config.chunk_config(),
+                                // This triplet becomes the synced epoch's
+                                // state
+                                // index entry; its delta root is the next
+                                // snapshot's intermediate_delta_root.
+                                related_data
+                                    .true_state_root_by_blame_info
+                                    .state_root
+                                    .clone(),
+                            )?,
+                        ))
+                    }
+                    Some(LvmtManifestOutcome::Ready(import, chunk_ids)) => {
+                        Some(ChunkDownload::Lvmt(
+                            LvmtChunkManager::new_and_start(
+                                ctx,
+                                manifest_manager.snapshot_candidate.clone(),
+                                import,
+                                chunk_ids,
+                                manifest_manager.active_peers.clone(),
+                                self.config.max_downloading_chunks,
+                                self.config.chunk_request_timeout,
+                            ),
+                        ))
+                    }
+                    Some(LvmtManifestOutcome::BaseNotAncestor) => {
+                        truncate_to_common_ancestor(ctx.manager);
+                        None
+                    }
+                    Some(LvmtManifestOutcome::BaseIsNotTheTip) => None,
+                };
+                match chunk_manager {
+                    Some(chunk_manager) => {
+                        inner.status =
+                            Status::DownloadingChunks(Instant::now());
+                        inner.chunk_manager = Some(chunk_manager);
+                        inner.related_data = Some(related_data);
+                    }
+                    None => {
+                        // Request again with the current historical tip as
+                        // the base.
+                        inner.status = Status::Inactive;
+                        inner.manifest_manager = None;
+                        inner.chunk_manager = None;
+                        inner.related_data = None;
+                        return Ok(());
+                    }
+                }
             }
             debug!("sync state progress: {:?}", *inner);
         } else {
@@ -255,9 +353,10 @@ impl SnapshotChunkSync {
     }
 
     pub fn handle_snapshot_chunk_response(
-        &self, ctx: &Context, chunk_key: ChunkKey, chunk: Chunk,
+        &self, ctx: &Context, chunk_key: SnapshotChunkId, chunk: SnapshotChunk,
     ) -> StorageResult<()> {
-        let mut inner = self.inner.write();
+        let mut guard = self.inner.write();
+        let inner = &mut *guard;
 
         if !matches!(inner.status, Status::DownloadingChunks(_)) {
             info!("Snapshot chunk {:?} received, but mismatch with current status {:?}",
@@ -265,23 +364,67 @@ impl SnapshotChunkSync {
             return Ok(());
         }
 
-        if let Some(chunk_manager) = &mut inner.chunk_manager {
-            if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
-                // Once the status becomes Completed, it will never be changed
-                // to another status, and all the related fields
-                // (snapshot_id, trust_blame_block, receipts, e.t.c.)
-                // of Inner will not be modified, because we return early in
-                // `update_status`
-                // and `handle_snapshot_manifest_response`. Thus, we can rely on
-                // the phase changing thread
-                // to call `restore_execution_state` later safely.
-                inner.status = Status::Completed;
+        let complete = match (&mut inner.chunk_manager, chunk_key, chunk) {
+            (
+                Some(ChunkDownload::Mpt(chunk_manager)),
+                SnapshotChunkId::Ranged(chunk_key),
+                SnapshotChunk::Ranged(chunk),
+            ) => chunk_manager.add_chunk(ctx, chunk_key, chunk)?,
+            (
+                Some(ChunkDownload::Lvmt(chunk_manager)),
+                SnapshotChunkId::Lvmt(chunk_id),
+                SnapshotChunk::Lvmt(chunk),
+            ) => {
+                if chunk_manager.add_chunk(ctx, chunk_id, chunk) {
+                    let import = chunk_manager
+                        .take_import()
+                        .expect("every chunk is applied");
+                    let related_data = inner
+                        .related_data
+                        .as_ref()
+                        .expect("set with the chunk manager");
+                    // The execution state goes to the block database before
+                    // the import is made readable: once the state is in the
+                    // engine, a restart replays from it and needs the
+                    // execution commitment. A stop in between leaves rows
+                    // that the next import or the replay writes again.
+                    Self::write_execution_state(related_data, ctx.manager);
+                    match import.finalize() {
+                        Ok(commit) => {
+                            info!("LVMT snapshot of {:?} imported", commit);
+                            true
+                        }
+                        Err(e) => {
+                            error!("failed to finalize the LVMT import: {}", e);
+                            inner.status = Status::Inactive;
+                            inner.chunk_manager = None;
+                            inner.related_data = None;
+                            inner.manifest_attempts += 1;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    false
+                }
             }
-        } else {
-            debug!(
-                "Chunk {:?} received in status {:?}",
-                chunk_key, inner.status
-            );
+            (chunk_manager, chunk_key, _) => {
+                debug!(
+                    "Chunk {:?} received in status {:?}, download {:?}",
+                    chunk_key, inner.status, chunk_manager
+                );
+                false
+            }
+        };
+        if complete {
+            // Once the status becomes Completed, it will never be changed
+            // to another status, and all the related fields
+            // (snapshot_id, trust_blame_block, receipts, e.t.c.)
+            // of Inner will not be modified, because we return early in
+            // `update_status`
+            // and `handle_snapshot_manifest_response`. Thus, we can rely on
+            // the phase changing thread
+            // to call `restore_execution_state` later safely.
+            inner.status = Status::Completed;
         }
         info!("sync state progress: {:?}", *inner);
         Ok(())
@@ -295,6 +438,21 @@ impl SnapshotChunkSync {
             .related_data
             .as_ref()
             .expect("Set after receving manifest");
+        Self::write_execution_state(related_data, sync_handler);
+    }
+
+    /// Writes what executing the blocks after the synced epoch needs and the
+    /// node cannot compute: the execution commitments of the synced epoch and
+    /// the `REWARD_EPOCH_COUNT` epochs before it, and their receipts.
+    ///
+    /// Under LVMT, an epoch before the synced one whose commitment is already
+    /// in the block database was executed here, on the same block, when the
+    /// import goes on top of local states; its own commitment is kept, since
+    /// the one built from the manifest has a placeholder state root.
+    fn write_execution_state(
+        related_data: &RelatedData,
+        sync_handler: &SynchronizationProtocolHandler,
+    ) {
         let mut deferred_block_hash =
             related_data.snapshot_info.get_snapshot_epoch_id().clone();
         // FIXME: Because state_root_aux_info can't be computed for state block
@@ -303,21 +461,40 @@ impl SnapshotChunkSync {
         for i in related_data.blame_vec_offset
             ..(related_data.blame_vec_offset + REWARD_EPOCH_COUNT as usize)
         {
-            info!(
-                "insert_epoch_execution_commitment for block hash {:?}",
-                &deferred_block_hash
-            );
-            sync_handler
-                .graph
-                .data_man
-                .insert_epoch_execution_commitment(
-                    deferred_block_hash,
-                    // FIXME: the state root is wrong for epochs before sync
-                    // FIXME: point. but these information won't be used.
-                    related_data.true_state_root_by_blame_info.clone(),
-                    related_data.receipt_blame_vec[i],
-                    related_data.bloom_blame_vec[i],
+            let executed_here = sync_handler.storage.is_lvmt()
+                && i != related_data.blame_vec_offset
+                && sync_handler
+                    .graph
+                    .data_man
+                    .load_epoch_execution_commitment_from_db(
+                        &deferred_block_hash,
+                    )
+                    .is_some();
+            if executed_here {
+                info!(
+                    "keep the local execution commitment for block hash {:?}",
+                    &deferred_block_hash
                 );
+            } else {
+                info!(
+                    "insert_epoch_execution_commitment for block hash {:?}",
+                    &deferred_block_hash
+                );
+            }
+            if !executed_here {
+                sync_handler
+                    .graph
+                    .data_man
+                    .insert_epoch_execution_commitment(
+                        deferred_block_hash,
+                        // FIXME: the state root is wrong for epochs before
+                        // FIXME: sync point. but these information won't be
+                        // FIXME: used.
+                        related_data.true_state_root_by_blame_info.clone(),
+                        related_data.receipt_blame_vec[i],
+                        related_data.bloom_blame_vec[i],
+                    );
+            }
             let block = sync_handler
                 .graph
                 .data_man
@@ -503,10 +680,24 @@ impl SnapshotChunkSync {
                 .block_header_by_hash(&epoch_to_sync)
                 .expect("Syncing checkpoint should have available header")
                 .height();
-            let candidates = vec![SnapshotSyncCandidate::FullSync {
-                height,
-                snapshot_epoch_id: epoch_to_sync,
-            }];
+            let candidate = match sync_handler.storage.as_lvmt() {
+                None => SnapshotSyncCandidate::FullSync {
+                    height,
+                    snapshot_epoch_id: epoch_to_sync,
+                },
+                Some(engine) => match engine.historical_tip() {
+                    Ok(base) => SnapshotSyncCandidate::LvmtSync {
+                        height,
+                        snapshot_epoch_id: epoch_to_sync,
+                        base,
+                    },
+                    Err(e) => {
+                        error!("failed to read the LVMT historical tip: {}", e);
+                        return;
+                    }
+                },
+            };
+            let candidates = vec![candidate];
             inner.start_sync(current_era_genesis, candidates, io, sync_handler)
         }
         debug!("sync state status after updating: {:?}", *inner);
@@ -527,6 +718,63 @@ impl SnapshotChunkSync {
                 inner.manifest_attempts += 1;
             }
         }
+    }
+}
+
+/// Truncates the local LVMT history to the highest state it shares with the
+/// network's pivot chain, so that the next import goes on top of it.
+///
+/// The import is asked for on top of the historical tip L, and the engine
+/// found L is not an ancestor of the snapshot: the local history is on a
+/// fork. Walking down the network's pivot chain from L's height, the first
+/// block whose state is here is the common ancestor. A state is keyed by its
+/// block hash, so a state on the local fork is never taken for one on the
+/// network's chain, and the engine answers by the readable range, so a
+/// commit in the gap below an earlier import is not taken either.
+fn truncate_to_common_ancestor(sync_handler: &SynchronizationProtocolHandler) {
+    let engine = match sync_handler.storage.as_lvmt() {
+        Some(engine) => engine,
+        None => return,
+    };
+    let tip_height = match engine.historical_tip() {
+        Ok(Some((_, height))) => height,
+        Ok(None) => return,
+        Err(e) => {
+            error!("failed to read the LVMT historical tip: {}", e);
+            return;
+        }
+    };
+    let consensus = &sync_handler.graph.consensus;
+    let mut height = tip_height.min(consensus.best_epoch_number());
+    loop {
+        let on_chain = consensus
+            .get_hash_from_epoch_number(EpochNumber::Number(height))
+            .ok()
+            .map_or(false, |hash| {
+                sync_handler.storage.usable_as_base(&hash).unwrap_or(false)
+            });
+        if on_chain {
+            info!(
+                "the local LVMT history forks from the network above height \
+                 {} (historical tip at {})",
+                height, tip_height
+            );
+            if let Err(e) = engine.truncate_history(height) {
+                error!(
+                    "failed to truncate the LVMT history to height {}: {}",
+                    height, e
+                );
+            }
+            return;
+        }
+        if height == 0 {
+            error!(
+                "the local LVMT history shares no readable state with the \
+                 network; remove the data directory to sync from scratch"
+            );
+            return;
+        }
+        height -= 1;
     }
 }
 
