@@ -150,7 +150,7 @@ impl ConsensusGraph {
             }
         } else if self.best_epoch_number() + CATCH_UP_EPOCH_LAG_THRESHOLD
             < peer_median_epoch
-            && self.has_yet_to_choose()
+            && (self.has_yet_to_choose() || self.imports_checkpoint())
         {
             return false;
         }
@@ -181,6 +181,15 @@ impl ConsensusGraph {
     /// pick is already fixed.
     fn replays_from_local_state(&self) -> bool {
         self.inner.read().catch_up_choice == Some(CatchUpChoice::Replay)
+    }
+
+    /// Whether this node chose to import the state of the stable checkpoint.
+    /// It then waits for the headers to come close to the peers even without
+    /// `sync_state_epoch_gap` (an archive node), like a node that has yet to
+    /// choose: the checkpoint is taken from the headers it has when it
+    /// leaves, and from part of them it may be one the peers no longer hold.
+    fn imports_checkpoint(&self) -> bool {
+        self.inner.read().catch_up_choice == Some(CatchUpChoice::Import)
     }
 
     /// Record the latest epoch of the peers seen while syncing headers. It
