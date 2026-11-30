@@ -464,6 +464,21 @@ impl LvmtStorageEngine {
             conf.additional_maintained_snapshot_count,
             conf.consensus_param.snapshot_epoch_count,
         );
+        if conf.dev_lvmt_export_preparation_pause_ms > 0
+            || conf.dev_lvmt_export_load_pause_ms > 0
+        {
+            warn!(
+                "LVMT: pausing {} ms in every snapshot preparation and {} ms \
+                 in every chunk load, as configured for tests",
+                conf.dev_lvmt_export_preparation_pause_ms,
+                conf.dev_lvmt_export_load_pause_ms
+            );
+        }
+        // Set even when zero: the pauses are process-wide.
+        storage2::set_export_pauses(
+            Duration::from_millis(conf.dev_lvmt_export_preparation_pause_ms),
+            Duration::from_millis(conf.dev_lvmt_export_load_pause_ms),
+        );
         let history_gc = Arc::new(HistoryGc::default());
         history_gc.floor.store(
             manager.history_floor().map_err(backend_to_storage_err)?,

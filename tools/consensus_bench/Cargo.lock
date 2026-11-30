@@ -1859,7 +1859,7 @@ dependencies = [
 [[package]]
 name = "cfx-storage2"
 version = "0.1.0"
-source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=03b9109#03b9109c88d4048e5633ab9c8e82800e2a42b1ec"
+source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=c4d12bc#c4d12bc5727d50e3ffcab73b87a68ba5ee63a205"
 dependencies = [
  "amt",
  "ark-bls12-381",

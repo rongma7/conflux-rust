@@ -11,7 +11,11 @@ edition = "2021"
 # project uses ethereum-types 0.16, and the storage crate on the other side
 # does the [u8; 32] hop when it calls into us.
 [dependencies]
-cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "03b9109" }
+# `test-hooks` lets the integration tests pause preparing a snapshot and
+# loading a chunk (`set_export_pauses`). It is on in every build, since the
+# python tests run the release binary `dev-support/test.sh` builds; with no
+# pause set it costs one atomic load per preparation or chunk load.
+cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "c4d12bc", features = ["test-hooks"] }
 # Pinned to the version cfx-storage2 uses, so the H256 we hand its API is the
 # same H256 it returns. The upper storage crate handles its own H256 at a
 # different version and only crosses with [u8; 32].

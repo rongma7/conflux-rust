@@ -152,6 +152,9 @@ pub struct StorageConfiguration {
     pub dev_lvmt_refused_truncations: u64,
     /// Tests only: the same for snapshot imports.
     pub dev_lvmt_refused_imports: u64,
+    /// Tests only: the pauses of `storage2::set_export_pauses`, in ms.
+    pub dev_lvmt_export_preparation_pause_ms: u64,
+    pub dev_lvmt_export_load_pause_ms: u64,
 }
 
 impl StorageConfiguration {
@@ -207,6 +210,8 @@ impl StorageConfiguration {
             lvmt_pending_retention_commits: None,
             dev_lvmt_refused_truncations: 0,
             dev_lvmt_refused_imports: 0,
+            dev_lvmt_export_preparation_pause_ms: 0,
+            dev_lvmt_export_load_pause_ms: 0,
         }
     }
 

@@ -450,6 +450,11 @@ build_config! {
         // prepared for a peer, before it does them.
         (dev_lvmt_refused_truncations, (u64), 0)
         (dev_lvmt_refused_imports, (u64), 0)
+        // Tests only: how long the LVMT store pauses in every preparation of
+        // a snapshot of a historical commit, and in every chunk load of one,
+        // while truncations and imports are kept apart from it.
+        (dev_lvmt_export_preparation_pause_ms, (u64), 0)
+        (dev_lvmt_export_load_pause_ms, (u64), 0)
     }
     {
         // Development related section.
@@ -906,6 +911,12 @@ impl Configuration {
                 .raw_conf
                 .dev_lvmt_refused_truncations,
             dev_lvmt_refused_imports: self.raw_conf.dev_lvmt_refused_imports,
+            dev_lvmt_export_preparation_pause_ms: self
+                .raw_conf
+                .dev_lvmt_export_preparation_pause_ms,
+            dev_lvmt_export_load_pause_ms: self
+                .raw_conf
+                .dev_lvmt_export_load_pause_ms,
         }
     }
 

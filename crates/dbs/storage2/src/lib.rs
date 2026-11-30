@@ -11,6 +11,7 @@ use std::{
     ops::Bound,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use amt::{AmtParams, CreateMode};
@@ -756,6 +757,16 @@ impl LvmtStateManager {
 /// Returns `Ok(Some(value))` if the key is present (empty value = deleted),
 /// `Ok(None)` if the key was never written, and `Err` if the proof does not
 /// check out against `state_root`.
+/// Tests only: every later snapshot preparation of a historical commit, and
+/// every chunk load of such a snapshot, pauses this long once the store keeps
+/// it apart from truncations and imports (zero: no pause). A truncation or an
+/// import begun meanwhile is refused during a preparation, and waits for a
+/// load. Preparations of a pending commit do not pause.
+pub fn set_export_pauses(preparation: Duration, load: Duration) {
+    cfx_storage2::export_pauses::set_preparation_pause(preparation);
+    cfx_storage2::export_pauses::set_load_pause(load);
+}
+
 pub fn verify_lvmt(
     state_root: &H256, key: &[u8], proof_bytes: &[u8],
 ) -> Result<Option<Box<[u8]>>> {
