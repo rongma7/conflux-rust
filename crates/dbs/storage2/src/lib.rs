@@ -19,9 +19,10 @@ use cfx_storage2::{
         impls::kvdb_rocksdb::WrappedRocksDb, HistoricalTableName,
         PendingTableName,
     },
-    verify_lvmt_proof, Applied, ExportPin, ImportSession, LvmtProof,
-    LvmtStorage, Manifest, ManifestHeader, PendingCleanup, PendingSnapshot,
-    PreparedCommit, SnapshotExport, SnapshotSyncError, StorageError,
+    verify_lvmt_proof, Applied, ExportPin, HistoricalReader, ImportSession,
+    LvmtProof, LvmtStorage, Manifest, ManifestHeader, PendingCleanup,
+    PendingSnapshot, PreparedCommit, SnapshotExport, SnapshotSyncError,
+    StorageError,
 };
 pub use ethereum_types::H256;
 use once_cell::sync::Lazy;
@@ -62,6 +63,10 @@ pub enum Error {
     /// the local history is on another fork.
     #[error("snapshot base is not an ancestor of the snapshot's commit")]
     BaseNotAncestor,
+    /// A truncation or an import step was refused because a snapshot is
+    /// being prepared without the store's lock. Retry once it is done.
+    #[error("a snapshot is being prepared")]
+    ExportBeingPrepared,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -79,11 +84,19 @@ fn snapshot_err(e: StorageError) -> Error {
         StorageError::SnapshotSync(
             e @ SnapshotSyncError::BaseIsNotTheTip { .. },
         ) => Error::BaseIsNotTheTip(e.to_string()),
+        StorageError::SnapshotSync(SnapshotSyncError::ExportBeingPrepared) => {
+            Error::ExportBeingPrepared
+        }
         e => backend_err(e),
     }
 }
 
 type Backend = LvmtStorage<
+    WrappedRocksDb<HistoricalTableName>,
+    WrappedRocksDb<PendingTableName>,
+>;
+
+type BackendHistoricalReader = HistoricalReader<
     WrappedRocksDb<HistoricalTableName>,
     WrappedRocksDb<PendingTableName>,
 >;
@@ -536,9 +549,19 @@ impl SnapshotManifestHeader {
 /// [`LvmtStateManager::prepare_snapshot`]. While it lives, historical GC
 /// keeps the commit readable.
 pub struct LvmtSnapshotExport {
-    backend: Arc<RwLock<Backend>>,
+    source: ExportSource,
     export: SnapshotExport,
     _pin: ExportPin,
+}
+
+/// Where the chunks of an export are read from.
+enum ExportSource {
+    /// A historical commit: read without the store's lock, so commits go on
+    /// meanwhile. The store keeps truncations and imports apart from each
+    /// load.
+    Historical(BackendHistoricalReader),
+    /// A commit still in the pending part: read under the store's lock.
+    Locked(Arc<RwLock<Backend>>),
 }
 
 impl LvmtSnapshotExport {
@@ -546,14 +569,23 @@ impl LvmtSnapshotExport {
         self.export.manifest_bytes(max_bytes).map_err(backend_err)
     }
 
+    /// Must not be called with the store's lock held: a truncation or an
+    /// import step holding the write lock may wait for this load to end.
     pub fn load_chunk(
         &self, chunk_id: &[u8], max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        let guard = self.backend.read();
-        let reader = guard.as_reader().map_err(backend_err)?;
-        self.export
-            .load_chunk(&reader, chunk_id, max_bytes)
-            .map_err(backend_err)
+        match &self.source {
+            ExportSource::Historical(reader) => reader
+                .load_chunk(&self.export, chunk_id, max_bytes)
+                .map_err(backend_err),
+            ExportSource::Locked(backend) => {
+                let guard = backend.read();
+                let reader = guard.as_reader().map_err(backend_err)?;
+                self.export
+                    .load_chunk(&reader, chunk_id, max_bytes)
+                    .map_err(backend_err)
+            }
+        }
     }
 }
 
@@ -581,7 +613,7 @@ impl LvmtImport {
         let applied = self
             .session
             .apply_chunk(&*guard, chunk, &AMT)
-            .map_err(backend_err)?;
+            .map_err(snapshot_err)?;
         Ok(match applied {
             Applied::Accepted => ChunkApplied::Accepted,
             Applied::Deferred => ChunkApplied::Deferred,
@@ -595,13 +627,13 @@ impl LvmtImport {
     /// the pending part and reopens the store on the commit.
     pub fn finalize(self) -> Result<H256> {
         let mut guard = self.backend.write();
-        self.session.finalize(&mut *guard).map_err(backend_err)
+        self.session.finalize(&mut *guard).map_err(snapshot_err)
     }
 
     /// Takes the store back to the base of the import.
     pub fn abort(self) -> Result<()> {
         let mut guard = self.backend.write();
-        self.session.abort(&mut *guard).map_err(backend_err)
+        self.session.abort(&mut *guard).map_err(snapshot_err)
     }
 }
 
@@ -620,20 +652,65 @@ impl LvmtStateManager {
     /// Plans the snapshot of `commit` for a receiver whose historical tip is
     /// `base` (`None`: an empty receiver), with chunks of at most
     /// `max_chunk_bytes`.
+    ///
+    /// A historical commit is planned without the store's lock, so commits
+    /// and confirmations go on meanwhile; truncations and import steps are
+    /// refused with [`Error::ExportBeingPrepared`] until it is done. A
+    /// commit still in the pending part is planned under the read lock.
+    /// Must not be called with the store's lock held.
     pub fn prepare_snapshot(
         &self, commit: H256, base: Option<(H256, u64)>, max_chunk_bytes: usize,
     ) -> Result<LvmtSnapshotExport> {
-        let guard = self.backend.read();
-        let reader = guard.as_reader().map_err(backend_err)?;
-        let export = reader
-            .prepare_snapshot_with_base(commit, base, max_chunk_bytes)
-            .map_err(snapshot_err)?;
-        let pin = guard.pin_export(export.header().height);
-        Ok(LvmtSnapshotExport {
-            backend: self.backend.clone(),
-            export,
-            _pin: pin,
-        })
+        let reader = self.backend.read().historical_reader();
+        match reader.prepare_snapshot_with_base(commit, base, max_chunk_bytes) {
+            Ok(export) => {
+                let height = export.header().height;
+                let guard = self.backend.read();
+                let pin = guard.pin_export(height);
+                // GC does nothing while an export is being prepared, and the
+                // height is pinned from here on; in between, GC may have
+                // passed it, which leaves an export that cannot be served.
+                let floor = guard.history_floor().map_err(backend_err)?;
+                if floor > height {
+                    return Err(Error::Backend(format!(
+                        "the history was collected above the snapshot at \
+                         height {} (floor {}) while it was prepared",
+                        height, floor
+                    )));
+                }
+                log::info!(
+                    "LVMT snapshot of {:?} prepared without the store's lock",
+                    commit
+                );
+                Ok(LvmtSnapshotExport {
+                    source: ExportSource::Historical(reader),
+                    export,
+                    _pin: pin,
+                })
+            }
+            // Not historical: still in the pending part, or unknown.
+            Err(StorageError::SnapshotSync(
+                SnapshotSyncError::CommitNotFound(_),
+            )) => {
+                let guard = self.backend.read();
+                let reader = guard.as_reader().map_err(backend_err)?;
+                let export = reader
+                    .prepare_snapshot_with_base(commit, base, max_chunk_bytes)
+                    .map_err(snapshot_err)?;
+                let pin = guard.pin_export(export.header().height);
+                log::info!(
+                    "LVMT snapshot of {:?} is in the pending part, prepared \
+                     under the store's lock",
+                    commit
+                );
+                Ok(LvmtSnapshotExport {
+                    source: ExportSource::Locked(self.backend.clone()),
+                    export,
+                    _pin: pin,
+                })
+            }
+            Err(e) => Err(snapshot_err(e)),
+        }
     }
 
     /// Starts importing the snapshot of an encoded manifest on top of the
@@ -651,7 +728,7 @@ impl LvmtStateManager {
 
     /// Removes an unfinished import, going back to its base.
     pub fn abort_import(&self) -> Result<bool> {
-        self.backend.write().abort_import().map_err(backend_err)
+        self.backend.write().abort_import().map_err(snapshot_err)
     }
 
     /// Truncates the historical part to `height`, dropping everything above
@@ -660,7 +737,7 @@ impl LvmtStateManager {
         self.backend
             .write()
             .truncate_history(height)
-            .map_err(backend_err)
+            .map_err(snapshot_err)
     }
 
     /// Raises the lowest readable height to `floor`, lowered to the
@@ -707,4 +784,154 @@ pub fn to_key_prefix_iter_upper_bound(key_prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use super::*;
+
+    fn epoch(n: u64) -> H256 { H256::from_low_u64_be(n + 1) }
+
+    /// A store with commits at heights `0..=top` on one chain, each writing
+    /// a key of its own, and the history migrated up to `historical`: the
+    /// pending root goes to the height above it.
+    fn store(dir: &Path, top: u64, historical: u64) -> Arc<LvmtStateManager> {
+        let manager = LvmtStateManager::new_arc(
+            dir.join("historical"),
+            dir.join("pending"),
+        )
+        .unwrap();
+        let mut state = manager.open_state_for_genesis_write();
+        state.set(b"key-0", b"value-0".to_vec().into()).unwrap();
+        state.commit(epoch(0)).unwrap();
+        for n in 1..=top {
+            let mut state =
+                manager.open_state_for_next_epoch(epoch(n - 1)).unwrap();
+            let key = format!("key-{}", n);
+            let value = format!("value-{}", n);
+            state
+                .set(key.as_bytes(), value.into_bytes().into())
+                .unwrap();
+            state.commit(epoch(n)).unwrap();
+        }
+        let maintenance = manager
+            .maintenance_deferred(Some((historical + 1, epoch(top))))
+            .unwrap();
+        if let Some(snapshot) = maintenance.snapshot {
+            snapshot.run().unwrap();
+        }
+        if let Some(cleanup) = maintenance.cleanup {
+            cleanup.run().unwrap();
+        }
+        assert_eq!(
+            manager.historical_tip().unwrap(),
+            Some((epoch(historical), historical))
+        );
+        manager
+    }
+
+    fn import(
+        manager: &Arc<LvmtStateManager>, export: &LvmtSnapshotExport,
+    ) -> H256 {
+        let manifest = export.manifest_bytes(usize::MAX).unwrap();
+        let (_, chunk_ids) = SnapshotManifestHeader::decode(&manifest).unwrap();
+        let mut session = manager.begin_import(&manifest).unwrap();
+        let mut deferred = vec![];
+        for id in &chunk_ids {
+            let chunk = export.load_chunk(id, usize::MAX).unwrap();
+            if session.apply_chunk(&chunk).unwrap() == ChunkApplied::Deferred {
+                deferred.push(chunk);
+            }
+        }
+        for chunk in deferred {
+            assert_ne!(
+                session.apply_chunk(&chunk).unwrap(),
+                ChunkApplied::Deferred
+            );
+        }
+        session.finalize().unwrap()
+    }
+
+    /// A historical commit is exported through the reader that holds no
+    /// borrow of the store: its chunks load while another thread holds the
+    /// store's write lock, as a commit does. The export imports into an
+    /// empty store with the sender's state root.
+    #[test]
+    fn historical_export_does_not_take_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = store(&dir.path().join("sender"), 8, 5);
+        let export = sender.prepare_snapshot(epoch(3), None, 1 << 16).unwrap();
+        assert!(matches!(export.source, ExportSource::Historical(_)));
+
+        let manifest = export.manifest_bytes(usize::MAX).unwrap();
+        let (_, chunk_ids) = SnapshotManifestHeader::decode(&manifest).unwrap();
+        let export = Arc::new(export);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let backend = sender.backend.clone();
+        let writer = thread::spawn(move || {
+            let _guard = backend.write();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        {
+            let export = export.clone();
+            let id = chunk_ids[0].clone();
+            thread::spawn(move || {
+                loaded_tx.send(export.load_chunk(&id, usize::MAX)).unwrap();
+            });
+        }
+        let loaded = loaded_rx.recv_timeout(Duration::from_secs(30));
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(
+            matches!(loaded, Ok(Ok(_))),
+            "a chunk did not load while the write lock was held"
+        );
+
+        let empty = LvmtStateManager::new_arc(
+            dir.path().join("receiver").join("historical"),
+            dir.path().join("receiver").join("pending"),
+        )
+        .unwrap();
+        assert_eq!(import(&empty, &export), epoch(3));
+        assert_eq!(
+            empty
+                .open_state_at_epoch(epoch(3))
+                .unwrap()
+                .unwrap()
+                .get(b"key-3")
+                .unwrap()
+                .as_deref(),
+            Some(&b"value-3"[..])
+        );
+    }
+
+    /// A commit still in the pending part is exported under the lock, and
+    /// imports the same way.
+    #[test]
+    fn pending_export_takes_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = store(&dir.path().join("sender"), 8, 5);
+        let export = sender.prepare_snapshot(epoch(7), None, 1 << 16).unwrap();
+        assert!(matches!(export.source, ExportSource::Locked(_)));
+        let empty = LvmtStateManager::new_arc(
+            dir.path().join("receiver").join("historical"),
+            dir.path().join("receiver").join("pending"),
+        )
+        .unwrap();
+        assert_eq!(import(&empty, &export), epoch(7));
+    }
+
+    /// A commit the store does not have is not exported either way.
+    #[test]
+    fn unknown_commit_is_not_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = store(dir.path(), 4, 2);
+        assert!(sender.prepare_snapshot(epoch(100), None, 1 << 16).is_err());
+    }
 }

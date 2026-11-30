@@ -8967,6 +8967,7 @@ dependencies = [
  "log",
  "once_cell",
  "parking_lot 0.12.1",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

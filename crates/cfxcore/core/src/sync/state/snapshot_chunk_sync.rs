@@ -322,7 +322,8 @@ impl SnapshotChunkSync {
                         truncate_to_common_ancestor(ctx.manager);
                         None
                     }
-                    Some(LvmtManifestOutcome::BaseIsNotTheTip) => None,
+                    Some(LvmtManifestOutcome::BaseIsNotTheTip)
+                    | Some(LvmtManifestOutcome::ExportBeingPrepared) => None,
                 };
                 match chunk_manager {
                     Some(chunk_manager) => {
@@ -759,6 +760,9 @@ fn truncate_to_common_ancestor(sync_handler: &SynchronizationProtocolHandler) {
                  {} (historical tip at {})",
                 height, tip_height
             );
+            // Refused while a snapshot is prepared for a peer: the next
+            // request still names the old tip, is refused as not an
+            // ancestor again, and comes back here.
             if let Err(e) = engine.truncate_history(height) {
                 error!(
                     "failed to truncate the LVMT history to height {}: {}",

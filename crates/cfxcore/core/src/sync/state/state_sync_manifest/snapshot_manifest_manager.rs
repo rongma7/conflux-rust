@@ -63,6 +63,9 @@ pub enum LvmtManifestOutcome {
     /// The historical tip is not the base the request named: request again
     /// with the current tip.
     BaseIsNotTheTip,
+    /// The node is preparing a snapshot for a peer, during which the store
+    /// refuses imports: request again later.
+    ExportBeingPrepared,
 }
 
 #[derive(Clone)]
@@ -370,6 +373,14 @@ impl SnapshotManifestManager {
             Err(LvmtImportRefused::BaseIsNotTheTip(msg)) => {
                 warn!("the LVMT snapshot base is outdated: {}", msg);
                 LvmtManifestOutcome::BaseIsNotTheTip
+            }
+            Err(LvmtImportRefused::ExportBeingPrepared) => {
+                info!(
+                    "a snapshot is being prepared for a peer, importing {:?} \
+                     later",
+                    self.snapshot_candidate
+                );
+                LvmtManifestOutcome::ExportBeingPrepared
             }
             Err(LvmtImportRefused::Failed(e)) => {
                 warn!("failed to verify the LVMT manifest: {}", e);

@@ -6,7 +6,10 @@
 //! `StorageEngine` trait the layered MPT engine implements. The caller
 //! chooses between the two at construction time via `StorageConfiguration`.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cfx_internal_common::StateRootWithAuxInfo;
 use parking_lot::Mutex;
@@ -116,6 +119,11 @@ const MAX_KEPT_EXPORTS: usize = 4;
 /// The number of snapshots prepared at the same time.
 const MAX_CONCURRENT_EXPORT_PREPARATIONS: usize = 2;
 
+/// How long no new snapshot is prepared after a truncation or an import was
+/// refused because one was being prepared: enough for the sync to ask again,
+/// so that it is not refused by the next preparation in turn.
+const EXPORT_HOLD_AFTER_REFUSAL: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 struct ExportCache {
     /// Most recently used last.
@@ -124,6 +132,32 @@ struct ExportCache {
     /// Bumped when the history is truncated: a preparation started before
     /// is not kept.
     generation: u64,
+    /// Imports under way. The store refuses every import step while a
+    /// snapshot is prepared, so none is started meanwhile.
+    imports: usize,
+    /// No snapshot is started before this: a truncation or an import was
+    /// refused and is to be retried.
+    held_until: Option<Instant>,
+}
+
+impl ExportCache {
+    fn may_start_preparing(&self) -> bool {
+        self.imports == 0
+            && self
+                .held_until
+                .map_or(true, |until| Instant::now() >= until)
+    }
+
+    fn hold_after_refusal(&mut self) {
+        self.held_until = Some(Instant::now() + EXPORT_HOLD_AFTER_REFUSAL);
+    }
+}
+
+/// Counts an import under way in the export cache while it lives.
+struct ImportUnderWay(Arc<Mutex<ExportCache>>);
+
+impl Drop for ImportUnderWay {
+    fn drop(&mut self) { self.0.lock().imports -= 1; }
 }
 
 /// The scalars of an LVMT snapshot manifest, and the ids of its chunks.
@@ -164,6 +198,9 @@ pub enum LvmtImportRefused {
     /// local history is on another fork. Truncate to the common ancestor and
     /// request again.
     BaseNotAncestor,
+    /// A snapshot is being prepared for a peer; ask again later. No new one
+    /// is started for a while meanwhile.
+    ExportBeingPrepared,
     Failed(Error),
 }
 
@@ -191,19 +228,26 @@ impl LvmtExport {
 pub use storage2::ChunkApplied as LvmtChunkApplied;
 
 /// An import being written; see `LvmtStorageEngine::begin_import`.
-pub struct LvmtImportSession(storage2::LvmtImport);
+/// While it lives, no snapshot is prepared for peers: the store would refuse
+/// the import steps meanwhile.
+pub struct LvmtImportSession {
+    import: storage2::LvmtImport,
+    _under_way: ImportUnderWay,
+}
 
 impl LvmtImportSession {
     pub fn apply_chunk(&mut self, chunk: &[u8]) -> Result<LvmtChunkApplied> {
-        self.0.apply_chunk(chunk).map_err(backend_to_storage_err)
+        self.import
+            .apply_chunk(chunk)
+            .map_err(backend_to_storage_err)
     }
 
-    pub fn missing_chunks(&self) -> usize { self.0.missing_chunks() }
+    pub fn missing_chunks(&self) -> usize { self.import.missing_chunks() }
 
     /// Makes the imported commit readable and reopens the store on it, the
     /// pending part dropped.
     pub fn finalize(self) -> Result<EpochId> {
-        self.0
+        self.import
             .finalize()
             .map(s2_to_epoch)
             .map_err(backend_to_storage_err)
@@ -211,7 +255,7 @@ impl LvmtImportSession {
 
     /// Takes the store back to the base of the import.
     pub fn abort(self) -> Result<()> {
-        self.0.abort().map_err(backend_to_storage_err)
+        self.import.abort().map_err(backend_to_storage_err)
     }
 }
 
@@ -248,6 +292,14 @@ impl LvmtStorageEngine {
             if cache.preparing.contains(&key)
                 || cache.preparing.len() >= MAX_CONCURRENT_EXPORT_PREPARATIONS
             {
+                return None;
+            }
+            if !cache.may_start_preparing() {
+                debug!(
+                    "LVMT: not preparing the snapshot of {:?} while an import \
+                     or a truncation waits",
+                    commit
+                );
                 return None;
             }
             cache.preparing.push(key);
@@ -307,8 +359,20 @@ impl LvmtStorageEngine {
     pub fn begin_import(
         &self, manifest: &[u8],
     ) -> std::result::Result<LvmtImportSession, LvmtImportRefused> {
+        // Counted before the store is asked, so that no preparation starts
+        // in between.
+        self.exports.lock().imports += 1;
+        let under_way = ImportUnderWay(self.exports.clone());
         match self.manager.begin_import(manifest) {
-            Ok(import) => Ok(LvmtImportSession(import)),
+            Ok(import) => Ok(LvmtImportSession {
+                import,
+                _under_way: under_way,
+            }),
+            Err(storage2::Error::ExportBeingPrepared) => {
+                drop(under_way);
+                self.exports.lock().hold_after_refusal();
+                Err(LvmtImportRefused::ExportBeingPrepared)
+            }
             Err(storage2::Error::BaseIsNotTheTip(msg)) => {
                 Err(LvmtImportRefused::BaseIsNotTheTip(msg))
             }
@@ -320,17 +384,29 @@ impl LvmtStorageEngine {
     }
 
     /// Truncates the historical part to `height`, dropping everything above
-    /// it. The state at `height` must be readable.
-    pub fn truncate_history(&self, height: u64) -> Result<()> {
+    /// it. The state at `height` must be readable. Returns `false` if a
+    /// snapshot is being prepared for a peer: nothing was truncated, ask
+    /// again later. No new one is started for a while meanwhile.
+    pub fn truncate_history(&self, height: u64) -> Result<bool> {
         info!("LVMT: truncating the history to height {}", height);
         {
             let mut cache = self.exports.lock();
             cache.ready.clear();
             cache.generation += 1;
         }
-        self.manager
-            .truncate_history(height)
-            .map_err(backend_to_storage_err)
+        match self.manager.truncate_history(height) {
+            Ok(()) => Ok(true),
+            Err(storage2::Error::ExportBeingPrepared) => {
+                info!(
+                    "LVMT: a snapshot is being prepared, truncating to height \
+                     {} later",
+                    height
+                );
+                self.exports.lock().hold_after_refusal();
+                Ok(false)
+            }
+            Err(e) => Err(backend_to_storage_err(e)),
+        }
     }
 
     pub fn new(conf: StorageConfiguration) -> Result<Self> {
