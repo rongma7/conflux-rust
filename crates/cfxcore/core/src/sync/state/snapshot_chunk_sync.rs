@@ -393,6 +393,14 @@ impl SnapshotChunkSync {
                 Some(ChunkDownload::Lvmt(chunk_manager)),
                 SnapshotChunkId::Lvmt(chunk_id),
                 SnapshotChunk::Lvmt(chunk),
+            ) if chunk.is_empty() => {
+                chunk_manager.on_not_ready(ctx, chunk_id);
+                false
+            }
+            (
+                Some(ChunkDownload::Lvmt(chunk_manager)),
+                SnapshotChunkId::Lvmt(chunk_id),
+                SnapshotChunk::Lvmt(chunk),
             ) => {
                 if chunk_manager.add_chunk(ctx, chunk_id, chunk) {
                     let import = chunk_manager

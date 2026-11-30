@@ -10,6 +10,12 @@
 //! the manifest lists the anchor chunks first and they are requested first,
 //! but responses come in any order, so a data chunk that arrives early is
 //! kept and applied again after the next accepted chunk.
+//!
+//! A peer answers with an empty chunk while it is still preparing the
+//! snapshot. The chunk is asked for again, from that peer only after
+//! `NOT_READY_DELAY`, so that the other peers are asked meanwhile. A peer not
+//! ready for longer than the chunk request timeout is no longer asked, as if
+//! its requests had timed out.
 
 use crate::sync::{
     message::{msgid, Context, SnapshotChunkRequest},
@@ -24,6 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long a peer that is still preparing the snapshot is not asked again.
+const NOT_READY_DELAY: Duration = Duration::from_secs(2);
+
 pub struct LvmtChunkManager {
     pub snapshot_candidate: SnapshotSyncCandidate,
     active_peers: HashSet<NodeId>,
@@ -35,6 +44,9 @@ pub struct LvmtChunkManager {
     num_downloaded: usize,
     max_downloading_chunks: usize,
     chunk_request_timeout: Duration,
+    /// Peers still preparing the snapshot: since when, and when to ask them
+    /// again.
+    not_ready_peers: HashMap<NodeId, (Instant, Instant)>,
     /// `None` once taken by `take_import` after every chunk is applied.
     import: Option<LvmtImportSession>,
 }
@@ -56,6 +68,7 @@ impl LvmtChunkManager {
             num_downloaded: 0,
             max_downloading_chunks,
             chunk_request_timeout,
+            not_ready_peers: Default::default(),
             import: Some(import),
         };
         manager.request_chunks(ctx);
@@ -76,6 +89,7 @@ impl LvmtChunkManager {
             );
             return false;
         }
+        self.not_ready_peers.remove(&ctx.node_id);
         self.num_downloaded += 1;
         let import = match &mut self.import {
             Some(import) => import,
@@ -99,6 +113,39 @@ impl LvmtChunkManager {
         }
         self.request_chunks(ctx);
         false
+    }
+
+    /// The peer of `ctx` answered that it is still preparing the snapshot,
+    /// or cannot serve it: asks for the chunk again, from that peer only
+    /// after `NOT_READY_DELAY`, and no longer once it has not been ready for
+    /// longer than the chunk request timeout.
+    pub fn on_not_ready(&mut self, ctx: &Context, chunk_id: Vec<u8>) {
+        if self.downloading_chunks.remove(&chunk_id).is_none() {
+            return;
+        }
+        // At the front: the anchor chunks come first in the manifest.
+        self.pending_chunks.push_front(chunk_id);
+        let now = Instant::now();
+        let since = self
+            .not_ready_peers
+            .get(&ctx.node_id)
+            .map_or(now, |(since, _)| *since);
+        if now.duration_since(since) > self.chunk_request_timeout {
+            debug!(
+                "LVMT snapshot still not ready at {:?}, no longer asking it",
+                ctx.node_id
+            );
+            self.not_ready_peers.remove(&ctx.node_id);
+            self.active_peers.remove(&ctx.node_id);
+        } else {
+            debug!(
+                "LVMT snapshot chunk not ready at {:?}, progress is {:?}",
+                ctx.node_id, self
+            );
+            self.not_ready_peers
+                .insert(ctx.node_id, (since, now + NOT_READY_DELAY));
+        }
+        self.request_chunks(ctx);
     }
 
     /// Applies the deferred data chunks whose anchor chunks are now all
@@ -146,8 +193,19 @@ impl LvmtChunkManager {
     }
 
     fn request_chunks(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        let ready_peers: HashSet<NodeId> = self
+            .active_peers
+            .iter()
+            .filter(|peer| {
+                self.not_ready_peers
+                    .get(*peer)
+                    .map_or(true, |(_, not_before)| *not_before <= now)
+            })
+            .cloned()
+            .collect();
         let chosen_peers = PeerFilter::new(msgid::GET_SNAPSHOT_CHUNK)
-            .choose_from(&self.active_peers)
+            .choose_from(&ready_peers)
             .select_n(
                 self.max_downloading_chunks
                     .saturating_sub(self.downloading_chunks.len()),
@@ -212,6 +270,7 @@ impl LvmtChunkManager {
 
     pub fn on_peer_disconnected(&mut self, peer: &NodeId) {
         self.active_peers.remove(peer);
+        self.not_ready_peers.remove(peer);
     }
 }
 

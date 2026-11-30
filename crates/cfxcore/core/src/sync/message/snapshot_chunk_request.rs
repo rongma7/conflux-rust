@@ -78,10 +78,10 @@ impl Handleable for SnapshotChunkRequest {
                 SnapshotChunkId::Lvmt(chunk_id),
             ) => match self.load_lvmt_chunk(ctx, chunk_id) {
                 Some(chunk) => SnapshotChunk::Lvmt(chunk),
-                // Not prepared yet (preparing starts then), or cannot be: no
-                // answer, the receiver asks again after its request times
-                // out.
-                None => return Ok(()),
+                // Not prepared yet (preparing starts then), or cannot be: an
+                // empty chunk, so that the receiver asks the other peers
+                // instead of waiting for its request to time out.
+                None => SnapshotChunk::Lvmt(vec![]),
             },
             _ => {
                 debug!(

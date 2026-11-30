@@ -47,9 +47,9 @@ impl Handleable for SnapshotChunkResponse {
                 chunk.validate(chunk_key)
             }
             // The storage engine verifies LVMT chunks when it applies them.
-            (SnapshotChunkId::Lvmt(_), SnapshotChunk::Lvmt(bytes))
-                if !bytes.is_empty() =>
-            {
+            // An empty one means that the peer is still preparing the
+            // snapshot, or cannot serve it.
+            (SnapshotChunkId::Lvmt(_), SnapshotChunk::Lvmt(bytes)) => {
                 debug!(
                     "handle_snapshot_chunk_response LVMT chunk of {} bytes",
                     bytes.len()
