@@ -131,6 +131,12 @@ impl Debug for ChunkDownload {
 
 // Only FullSync is supported. OneStepSync / IncSync were never implemented,
 // are deprecated, and rejected at decode (see `SnapshotSyncCandidate`).
+/// How long the sync waits before it asks for candidates again after the
+/// local store refused to import or to truncate because it is preparing a
+/// snapshot for a peer. A preparation may take tens of minutes; asking again
+/// at once would only be refused again, every update.
+const LVMT_REFUSED_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 struct Inner {
     status: Status,
 
@@ -141,6 +147,10 @@ struct Inner {
 
     related_data: Option<RelatedData>,
     manifest_attempts: usize,
+    /// The local store refused to import or to truncate because it is
+    /// preparing a snapshot for a peer, which may take long: candidates are
+    /// not asked for again before this.
+    retry_not_before: Option<Instant>,
 }
 
 impl Default for Inner {
@@ -156,6 +166,7 @@ impl Inner {
             chunk_manager: None,
             manifest_manager: None,
             manifest_attempts: 0,
+            retry_not_before: None,
         }
     }
 
@@ -319,11 +330,18 @@ impl SnapshotChunkSync {
                         ))
                     }
                     Some(LvmtManifestOutcome::BaseNotAncestor) => {
-                        truncate_to_common_ancestor(ctx.manager);
+                        if !truncate_to_common_ancestor(ctx.manager) {
+                            inner.retry_not_before =
+                                Some(Instant::now() + LVMT_REFUSED_RETRY_DELAY);
+                        }
                         None
                     }
-                    Some(LvmtManifestOutcome::BaseIsNotTheTip)
-                    | Some(LvmtManifestOutcome::ExportBeingPrepared) => None,
+                    Some(LvmtManifestOutcome::BaseIsNotTheTip) => None,
+                    Some(LvmtManifestOutcome::ExportBeingPrepared) => {
+                        inner.retry_not_before =
+                            Some(Instant::now() + LVMT_REFUSED_RETRY_DELAY);
+                        None
+                    }
                 };
                 match chunk_manager {
                     Some(chunk_manager) => {
@@ -673,6 +691,12 @@ impl SnapshotChunkSync {
         }
 
         if inner.status == Status::Inactive {
+            if let Some(not_before) = inner.retry_not_before {
+                if Instant::now() < not_before {
+                    return;
+                }
+                inner.retry_not_before = None;
+            }
             // New era started or all candidates fail, we should restart
             // candidates sync
             let height = sync_handler
@@ -732,17 +756,22 @@ impl SnapshotChunkSync {
 /// block hash, so a state on the local fork is never taken for one on the
 /// network's chain, and the engine answers by the readable range, so a
 /// commit in the gap below an earlier import is not taken either.
-fn truncate_to_common_ancestor(sync_handler: &SynchronizationProtocolHandler) {
+///
+/// Returns `false` if the store refused to truncate because it is preparing a
+/// snapshot for a peer.
+fn truncate_to_common_ancestor(
+    sync_handler: &SynchronizationProtocolHandler,
+) -> bool {
     let engine = match sync_handler.storage.as_lvmt() {
         Some(engine) => engine,
-        None => return,
+        None => return true,
     };
     let tip_height = match engine.historical_tip() {
         Ok(Some((_, height))) => height,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(e) => {
             error!("failed to read the LVMT historical tip: {}", e);
-            return;
+            return true;
         }
     };
     let consensus = &sync_handler.graph.consensus;
@@ -763,20 +792,23 @@ fn truncate_to_common_ancestor(sync_handler: &SynchronizationProtocolHandler) {
             // Refused while a snapshot is prepared for a peer: the next
             // request still names the old tip, is refused as not an
             // ancestor again, and comes back here.
-            if let Err(e) = engine.truncate_history(height) {
-                error!(
-                    "failed to truncate the LVMT history to height {}: {}",
-                    height, e
-                );
-            }
-            return;
+            return match engine.truncate_history(height) {
+                Ok(truncated) => truncated,
+                Err(e) => {
+                    error!(
+                        "failed to truncate the LVMT history to height {}: {}",
+                        height, e
+                    );
+                    true
+                }
+            };
         }
         if height == 0 {
             error!(
                 "the local LVMT history shares no readable state with the \
                  network; remove the data directory to sync from scratch"
             );
-            return;
+            return true;
         }
         height -= 1;
     }
