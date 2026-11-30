@@ -445,6 +445,11 @@ build_config! {
         // so mining preflight can replay fork state, matching the MPT engine's
         // retention window. Set explicitly to override.
         (lvmt_pending_retention_commits, (Option<u64>), None)
+        // Tests only: the number of history truncations, and of snapshot
+        // imports, the LVMT backend refuses as if a snapshot were being
+        // prepared for a peer, before it does them.
+        (dev_lvmt_refused_truncations, (u64), 0)
+        (dev_lvmt_refused_imports, (u64), 0)
     }
     {
         // Development related section.
@@ -897,6 +902,10 @@ impl Configuration {
             lvmt_pending_retention_commits: self
                 .raw_conf
                 .lvmt_pending_retention_commits,
+            dev_lvmt_refused_truncations: self
+                .raw_conf
+                .dev_lvmt_refused_truncations,
+            dev_lvmt_refused_imports: self.raw_conf.dev_lvmt_refused_imports,
         }
     }
 

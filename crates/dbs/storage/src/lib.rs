@@ -147,6 +147,11 @@ pub struct StorageConfiguration {
     /// default behavior matches the MPT engine's retention window.
     /// Ignored when `use_lvmt_storage` is false.
     pub lvmt_pending_retention_commits: Option<u64>,
+    /// Tests only: the number of history truncations the LVMT backend
+    /// refuses as if a snapshot were being prepared for a peer.
+    pub dev_lvmt_refused_truncations: u64,
+    /// Tests only: the same for snapshot imports.
+    pub dev_lvmt_refused_imports: u64,
 }
 
 impl StorageConfiguration {
@@ -200,6 +205,8 @@ impl StorageConfiguration {
             use_lvmt_storage: false,
             lvmt_proof_pool_threads: defaults::DEFAULT_LVMT_PROOF_POOL_THREADS,
             lvmt_pending_retention_commits: None,
+            dev_lvmt_refused_truncations: 0,
+            dev_lvmt_refused_imports: 0,
         }
     }
 

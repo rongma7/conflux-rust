@@ -100,6 +100,17 @@ pub struct LvmtStorageEngine {
     keep_full_history: bool,
     /// The historical GC, run on a thread of its own.
     history_gc: Arc<HistoryGc>,
+    /// Tests only: refusals still to be made, see
+    /// `StorageConfiguration::dev_lvmt_refused_truncations`.
+    refused_truncations: std::sync::atomic::AtomicU64,
+    refused_imports: std::sync::atomic::AtomicU64,
+}
+
+/// Takes one of the refusals still to be made, if any.
+fn take_refusal(left: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 #[derive(Default)]
@@ -363,7 +374,13 @@ impl LvmtStorageEngine {
         // in between.
         self.exports.lock().imports += 1;
         let under_way = ImportUnderWay(self.exports.clone());
-        match self.manager.begin_import(manifest) {
+        let begun = if take_refusal(&self.refused_imports) {
+            info!("LVMT: refusing the import as configured for tests");
+            Err(storage2::Error::ExportBeingPrepared)
+        } else {
+            self.manager.begin_import(manifest)
+        };
+        match begun {
             Ok(import) => Ok(LvmtImportSession {
                 import,
                 _under_way: under_way,
@@ -394,7 +411,13 @@ impl LvmtStorageEngine {
             cache.ready.clear();
             cache.generation += 1;
         }
-        match self.manager.truncate_history(height) {
+        let truncated = if take_refusal(&self.refused_truncations) {
+            info!("LVMT: refusing the truncation as configured for tests");
+            Err(storage2::Error::ExportBeingPrepared)
+        } else {
+            self.manager.truncate_history(height)
+        };
+        match truncated {
             Ok(()) => Ok(true),
             Err(storage2::Error::ExportBeingPrepared) => {
                 info!(
@@ -461,6 +484,8 @@ impl LvmtStorageEngine {
             genesis: Mutex::new((None, None)),
             keep_full_history,
             history_gc,
+            refused_truncations: conf.dev_lvmt_refused_truncations.into(),
+            refused_imports: conf.dev_lvmt_refused_imports.into(),
         })
     }
 
