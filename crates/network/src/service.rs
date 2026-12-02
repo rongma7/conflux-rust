@@ -897,13 +897,19 @@ impl NetworkServiceInner {
         let mut killed_nodes = HashSet::new();
         let mut w = self.dropped_nodes.write();
         for node_id in w.iter() {
+            // A node whose session is already gone (e.g. the peer closed it
+            // first) has nothing left to kill. Left in `dropped_nodes`, it
+            // would make `session_readable` / `session_writable` ignore its
+            // next session once the handshake names it, so that session
+            // would never exchange Hello.
             if self.kill_connection(
                 node_id,
                 io,
                 true,
                 Some(UpdateNodeOperation::Failure),
                 "peer dropped in manual", // reason
-            ) {
+            ) || !self.sessions.contains_node(node_id)
+            {
                 killed_nodes.insert(*node_id);
             }
         }
