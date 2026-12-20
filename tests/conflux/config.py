@@ -1,3 +1,4 @@
+import os
 from . import trie
 from eth_utils import decode_hex
 
@@ -68,3 +69,8 @@ small_local_test_conf = dict(
     enable_single_mpt_storage = "true",
     rpc_enable_metrics = "true",
 )
+
+# Run every node on another state engine: CONFLUX_STATE_ENGINE=flat.
+if os.environ.get("CONFLUX_STATE_ENGINE"):
+    small_local_test_conf["state_engine"] = '"{}"'.format(
+        os.environ["CONFLUX_STATE_ENGINE"])

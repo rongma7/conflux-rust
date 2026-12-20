@@ -2702,6 +2702,7 @@ dependencies = [
  "cfx-rpc-cfx-types",
  "cfx-rpc-eth-types",
  "cfx-rpc-primitives",
+ "cfx-state-engine",
  "cfx-statedb",
  "cfx-storage",
  "cfx-tasks",

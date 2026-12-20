@@ -25,6 +25,7 @@ use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };
 use cfx_rpc_cfx_types::apis::ApiSet;
+use cfx_state_engine::{EngineConfig, StateEngine};
 use cfx_storage::{NodeStorage, StorageEngine, StorageManager};
 use cfx_tasks::TaskManager;
 use cfx_types::{address_util::AddressUtil, Address, Space, U256};
@@ -241,36 +242,59 @@ pub fn initialize_common_modules(
     let storage_config = conf.storage_config(&node_type);
     let snapshot_epoch_count =
         storage_config.consensus_param.snapshot_epoch_count;
-    let concrete_storage_manager = Arc::new(
-        StorageManager::new(storage_config)
-            .expect("Failed to initialize storage."),
-    );
-
-    // Rebuild the storage engine's state index once, on the first boot of a
-    // binary which has that index. The state roots live in the ledger db,
-    // which is consensus schema, so the lookup is passed in from here.
-    // Must run before the genesis commit, which is the first index write.
-    if concrete_storage_manager
-        .needs_state_index_migration()
-        .map_err(|e| format!("Failed to read the state index: {}", e))?
+    let storage_manager: Arc<dyn NodeStorage> = match conf
+        .raw_conf
+        .state_engine
+        .as_str()
     {
-        let commitment_rows = DBManager::new(
-            ledger_db.clone(),
-            pow.clone(),
-            conf.data_mananger_config().db_type,
-        );
-        concrete_storage_manager
-            .migrate_state_index(&|epoch_id| {
-                commitment_rows
-                    .epoch_execution_commitment_from_db(epoch_id)
-                    .map(|commitment| {
-                        commitment.state_root_with_aux_info.state_root
-                    })
-            })
-            .map_err(|e| format!("Failed to rebuild the state index: {}", e))?;
-    }
+        "mpt" => {
+            let concrete_storage_manager = Arc::new(
+                StorageManager::new(storage_config)
+                    .expect("Failed to initialize storage."),
+            );
 
-    let storage_manager: Arc<dyn NodeStorage> = concrete_storage_manager;
+            // Rebuild the storage engine's state index once, on the first boot
+            // of a binary which has that index. The state roots
+            // live in the ledger db, which is consensus schema, so
+            // the lookup is passed in from here. Must run before
+            // the genesis commit, which is the first index write.
+            if concrete_storage_manager
+                .needs_state_index_migration()
+                .map_err(|e| format!("Failed to read the state index: {}", e))?
+            {
+                let commitment_rows = DBManager::new(
+                    ledger_db.clone(),
+                    pow.clone(),
+                    conf.data_mananger_config().db_type,
+                );
+                concrete_storage_manager
+                    .migrate_state_index(&|epoch_id| {
+                        commitment_rows
+                            .epoch_execution_commitment_from_db(epoch_id)
+                            .map(|commitment| {
+                                commitment.state_root_with_aux_info.state_root
+                            })
+                    })
+                    .map_err(|e| {
+                        format!("Failed to rebuild the state index: {}", e)
+                    })?;
+            }
+            concrete_storage_manager
+        }
+        "flat" => {
+            let mut engine_config = EngineConfig::new(
+                Path::new(&conf.raw_conf.conflux_data_dir).join("state_engine"),
+                snapshot_epoch_count,
+            );
+            engine_config.additional_maintained_snapshot_count =
+                conf.raw_conf.additional_maintained_snapshot_count;
+            engine_config.archive = matches!(node_type, NodeType::Archive);
+            StateEngine::open(engine_config).map_err(|e| {
+                format!("Failed to open the state engine: {}", e)
+            })?
+        }
+        other => return Err(format!("unknown state_engine {:?}", other)),
+    };
 
     {
         let storage_manager_log_weak_ptr = Arc::downgrade(&storage_manager);

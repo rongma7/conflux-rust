@@ -339,6 +339,9 @@ build_config! {
         // The conflux data dir, if unspecified, is the workdir where conflux is started.
         (conflux_data_dir, (String), "./blockchain_data".to_string())
         (enable_single_mpt_storage, (bool), false)
+        // The state storage engine: "mpt", the layered MPT engine, or
+        // "flat", the engine on a multi-version flat store.
+        (state_engine, (String), "mpt".to_string())
         (ledger_cache_size, (usize), DEFAULT_LEDGER_CACHE_SIZE)
         (invalid_block_hash_cache_size_in_count, (usize), DEFAULT_INVALID_BLOCK_HASH_CACHE_SIZE_IN_COUNT)
         (rocksdb_cache_size, (Option<usize>), Some(128))
