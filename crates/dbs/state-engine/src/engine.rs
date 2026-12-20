@@ -77,7 +77,7 @@ impl EngineConfig {
 pub struct StateEngine {
     config: EngineConfig,
     pub(crate) flat: Arc<FlatStore>,
-    snapshots: SnapshotStore,
+    pub(crate) snapshots: SnapshotStore,
     meta: MetaDb,
     pub(crate) tables: RwLock<Tables>,
     /// Commits are serialized; so are collections against them.
@@ -641,6 +641,24 @@ impl StateEngine {
     }
 }
 
+impl StateEngine {
+    /// The state of a committed epoch, with what only this engine offers
+    /// on it: proofs and storage roots.
+    pub fn view(
+        self: &Arc<Self>, epoch: &EpochId,
+    ) -> Result<Option<EpochView>> {
+        Ok(self.openable(epoch)?.map(|(record, delta, intermediate)| {
+            EpochView {
+                engine: self.clone(),
+                epoch: *epoch,
+                record,
+                delta,
+                intermediate,
+            }
+        }))
+    }
+}
+
 impl StorageEngine for StateEngine {
     fn open_state(
         self: Arc<Self>, version: StorageVersion, _opts: OpenOptions,
@@ -648,15 +666,9 @@ impl StorageEngine for StateEngine {
         let StorageVersion::Epoch(epoch) = version else {
             return Ok(Some(Box::new(EmptyView)));
         };
-        Ok(self.openable(&epoch)?.map(|(record, delta, intermediate)| {
-            Box::new(EpochView {
-                engine: self.clone(),
-                epoch,
-                record,
-                delta,
-                intermediate,
-            }) as Box<dyn StorageView>
-        }))
+        Ok(self
+            .view(&epoch)?
+            .map(|v| Box::new(v) as Box<dyn StorageView>))
     }
 
     fn commit(

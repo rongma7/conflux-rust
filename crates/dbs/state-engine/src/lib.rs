@@ -28,6 +28,7 @@
 mod engine;
 mod leaves;
 mod meta;
+mod proof;
 pub mod record;
 mod view;
 
@@ -36,3 +37,4 @@ mod tests;
 
 pub use engine::{EngineConfig, StateEngine};
 pub use leaves::{pack_nibbles, upper_bound, FlatLeaves};
+pub use view::EpochView;

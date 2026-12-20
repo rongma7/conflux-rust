@@ -37,7 +37,9 @@ pub struct EpochView {
     pub(crate) intermediate: Option<TrieVersion>,
 }
 
-fn flat_err(e: storage2_flat::Error) -> Error { Error::Msg(e.to_string()) }
+pub(crate) fn flat_err(e: storage2_flat::Error) -> Error {
+    Error::Msg(e.to_string())
+}
 
 impl StorageView for EpochView {
     /// The flat store holds the state each epoch reads, the three layers

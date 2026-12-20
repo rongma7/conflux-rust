@@ -230,6 +230,125 @@ fn compare_views(
     true
 }
 
+/// Where two debug renderings first differ, for a readable failure.
+fn first_difference(a: &str, b: &str) -> String {
+    let i = a
+        .bytes()
+        .zip(b.bytes())
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
+    let from = i.saturating_sub(400);
+    format!(
+        "new: ...{}\nold: ...{}",
+        &a[from..(i + 200).min(a.len())],
+        &b[from..(i + 200).min(b.len())]
+    )
+}
+
+/// Proofs of every key, and storage roots with their proofs for every
+/// account: the same nodes as the old engine's, and each proof checks
+/// against the epoch's roots.
+fn compare_proofs(
+    new: &Arc<StateEngine>, old: &Arc<StorageManager>, epoch: EpochId,
+    pool: &Pool, what: &str, cov: &mut ProofCoverage,
+) {
+    let nv = new.view(&epoch).unwrap().unwrap();
+    let ov = old
+        .open_layered_state(&epoch, OpenOptions::new(), true)
+        .unwrap()
+        .unwrap();
+    let root = nv.record.state_root();
+    let padding = nv.record.intermediate_padding.clone();
+    for desc in &pool.keys {
+        let (nval, nproof) = desc.with(|k| nv.get_with_proof(k)).unwrap();
+        let (oval, oproof) = desc.with(|k| ov.get_with_proof(k)).unwrap();
+        if nproof.intermediate_proof.is_some() {
+            cov.to_intermediate += 1;
+        }
+        if let Some(p) = &nproof.snapshot_proof {
+            if p.number_nodes() > 1 && nval.is_some() {
+                cov.to_snapshot_leaf += 1;
+            }
+        }
+        assert_eq!(
+            nval, oval,
+            "{}: proved value {:?} at {:?}",
+            what, desc, epoch
+        );
+        assert!(
+            nproof == oproof,
+            "{}: proof {:?} at {:?}\n{}",
+            what,
+            desc,
+            epoch,
+            first_difference(
+                &format!("{:?}", nproof),
+                &format!("{:?}", oproof)
+            )
+        );
+        assert!(
+            nproof.is_valid_kv(
+                &desc.plain_key(),
+                nval.as_deref(),
+                root.clone(),
+                padding.clone()
+            ),
+            "{}: proof {:?} at {:?} does not check",
+            what,
+            desc,
+            epoch
+        );
+    }
+    for (a, s, _) in &pool.accounts {
+        let address = cfx_types::AddressWithSpace {
+            address: *a,
+            space: *s,
+        };
+        let (nroot, nproof) = nv.get_storage_root_with_proof(&address).unwrap();
+        if nroot.snapshot.is_some() {
+            cov.snapshot_roots += 1;
+        }
+        if nroot.delta == primitives::MptValue::TombStone {
+            cov.tombstone_roots += 1;
+        }
+        let (oroot, oproof) = ov.get_storage_root_with_proof(&address).unwrap();
+        assert_eq!(
+            (
+                nroot.delta.clone(),
+                nroot.intermediate.clone(),
+                nroot.snapshot
+            ),
+            (
+                oroot.delta.clone(),
+                oroot.intermediate.clone(),
+                oroot.snapshot
+            ),
+            "{}: storage root {:?} at {:?}",
+            what,
+            a,
+            epoch
+        );
+        assert_eq!(
+            nproof, oproof,
+            "{}: storage root proof {:?} at {:?}",
+            what, a, epoch
+        );
+        let key = StorageKey::new_storage_root_key(a).with_space(*s);
+        assert!(
+            nproof.is_valid(
+                &key.to_key_bytes(),
+                &nroot,
+                root.clone(),
+                padding.clone()
+            ),
+            "{}: storage root proof {:?} at {:?} does not check",
+            what,
+            a,
+            epoch
+        );
+    }
+}
+
 /// What a run went through, to check that the paths that matter were taken.
 #[derive(Default, Debug)]
 struct Coverage {
@@ -239,6 +358,17 @@ struct Coverage {
     forked_periods: usize,
     restarts: usize,
     collections: usize,
+    /// Proofs that reached each layer, and storage roots with a node in
+    /// the snapshot or a tombstone in the delta trie.
+    proofs: ProofCoverage,
+}
+
+#[derive(Default, Debug)]
+struct ProofCoverage {
+    to_intermediate: usize,
+    to_snapshot_leaf: usize,
+    snapshot_roots: usize,
+    tombstone_roots: usize,
 }
 
 fn run_chain(seed: u8, epochs: usize) -> Coverage {
@@ -354,11 +484,21 @@ fn run_chain(seed: u8, epochs: usize) -> Coverage {
             seed,
             step
         );
+        compare_proofs(&new, &old, id, &pool, "tip", &mut cov.proofs);
         compared += 1;
         // An older epoch, which may be on a fork.
         let back = &all[rng.random_range(0..all.len())];
-        if back.height >= bound {
-            compare_views(&new, &old, back.id, &mut rng, &pool, "older");
+        if back.height >= bound
+            && compare_views(&new, &old, back.id, &mut rng, &pool, "older")
+        {
+            compare_proofs(
+                &new,
+                &old,
+                back.id,
+                &pool,
+                "older",
+                &mut cov.proofs,
+            );
         }
 
         if step % 9 == 8 && pivot.len() as u64 > 3 * N as u64 {
@@ -421,6 +561,13 @@ fn matches_the_old_engine() {
         let cov = run_chain(seed, 160);
         println!("seed {}: {:?}", seed, cov);
         forked_periods += cov.forked_periods;
+        let p = &cov.proofs;
+        assert!(
+            p.to_intermediate > 0 && p.to_snapshot_leaf > 0,
+            "proofs did not reach every layer: {:?}",
+            p
+        );
+        assert!(p.snapshot_roots > 0, "no storage root in a snapshot");
     }
     assert!(forked_periods > 0, "no fork started a period of its own");
 }
