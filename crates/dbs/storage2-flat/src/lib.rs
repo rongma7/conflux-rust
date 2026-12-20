@@ -366,15 +366,23 @@ impl FlatStore {
     }
 
     /// The first key in `[from, to)` (`to = None`: no upper end) in the
-    /// state of `commit`, with its value.
+    /// state of `commit`, with its value. See [`FlatStore::range`].
+    pub fn first_in_range(
+        &self, commit: &CommitId, from: &[u8], to: Option<&[u8]>,
+    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
+        Ok(self.range(commit, from, to, 1)?.into_iter().next())
+    }
+
+    /// The first `limit` keys in `[from, to)` (`to = None`: no upper end)
+    /// in the state of `commit`, with their values, in key order.
     ///
     /// A historical commit is read with one seek of the history. A pending
     /// commit is read by iterating the keys under the longest prefix that
     /// `from` and `to` share, from the first one, so it costs more the more
     /// keys come before `from` under that prefix.
-    pub fn first_in_range(
-        &self, commit: &CommitId, from: &[u8], to: Option<&[u8]>,
-    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
+    pub fn range(
+        &self, commit: &CommitId, from: &[u8], to: Option<&[u8]>, limit: usize,
+    ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>> {
         let (history, iter) = {
             let storage = self.read_storage();
             let reader = storage.as_reader().map_err(backend_err)?;
@@ -402,10 +410,11 @@ impl FlatStore {
         };
         if let Some(history) = history {
             let batch = history
-                .export(&to_s2(commit), from, to, 1)
+                .export(&to_s2(commit), from, to, limit)
                 .map_err(backend_err)?;
-            return Ok(batch.items.into_iter().next());
+            return Ok(batch.items);
         }
+        let mut out = Vec::new();
         let mut iter = iter.unwrap();
         while let Some(batch) =
             iter.next_batch(PREFIX_BATCH).map_err(backend_err)?
@@ -414,13 +423,13 @@ impl FlatStore {
                 if &*k < from {
                     continue;
                 }
-                if to.map_or(false, |to| &*k >= to) {
-                    return Ok(None);
+                if to.map_or(false, |to| &*k >= to) || out.len() >= limit {
+                    return Ok(out);
                 }
-                return Ok(Some((k, v)));
+                out.push((k, v));
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// The latest historical commit and its height, if any.

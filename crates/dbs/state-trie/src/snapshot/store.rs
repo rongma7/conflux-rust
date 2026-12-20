@@ -399,6 +399,24 @@ impl SnapshotStore {
         })
     }
 
+    /// Forget every version, for a bulk load of a state from elsewhere (a
+    /// snapshot sync).
+    pub fn reset(&self) -> Result<()> {
+        let _w = self.writer.lock();
+        let mut versions = self.versions.write();
+        // Row positions are nibbles and layer keys start with a version
+        // number below 2^31, meta keys with a letter: all are below 0xff.
+        let end = [0xffu8; 8];
+        for name in [CF_BASE, CF_LAYER, CF_META] {
+            self.db
+                .delete_range_cf(self.cf(name), &[][..], &end[..])
+                .map_err(db_err)?;
+        }
+        self.db.flush().map_err(db_err)?;
+        *versions = Versions::default();
+        Ok(())
+    }
+
     /// Forget version `id`; versions built on it stay readable.
     pub fn drop_version(&self, id: &H256) -> Result<()> {
         let _w = self.writer.lock();
