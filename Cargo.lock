@@ -2089,6 +2089,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfx-state-trie"
+version = "1.0.0"
+dependencies = [
+ "cfx-types",
+ "keccak-hash",
+ "lazy_static",
+ "primitives",
+ "rlp 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "cfx-statedb"
 version = "1.0.0"
 dependencies = [
@@ -2113,6 +2125,7 @@ dependencies = [
  "cfg-if 1.0.0",
  "cfx-db-errors",
  "cfx-internal-common",
+ "cfx-state-trie",
  "cfx-types",
  "cfx-util-macros",
  "delegate 0.5.2",

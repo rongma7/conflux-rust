@@ -15,7 +15,7 @@ extern crate log;
 #[macro_use]
 pub mod utils;
 
-mod delta_mpt_key;
+pub(crate) use cfx_state_trie::delta_key as delta_mpt_key;
 pub(self) mod snapshot_manager;
 mod state;
 mod state_manager;
