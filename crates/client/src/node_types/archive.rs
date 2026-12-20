@@ -8,7 +8,7 @@ use crate::{
 };
 use blockgen::BlockGenerator;
 use cfx_rpc_builder::RpcServerHandle;
-use cfx_storage::StorageManager;
+use cfx_storage::NodeStorage;
 use cfx_tasks::TaskManager;
 use cfxcore::{
     pow::PowComputer, ConsensusGraph, NodeType, SynchronizationService,
@@ -21,7 +21,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 
 pub struct ArchiveClientExtraComponents {
     pub consensus: Arc<ConsensusGraph>,
-    pub storage: Arc<StorageManager>,
+    pub storage: Arc<dyn NodeStorage>,
     pub sync: Arc<SynchronizationService>,
     pub txpool: Arc<TransactionPool>,
     pub pow: Arc<PowComputer>,

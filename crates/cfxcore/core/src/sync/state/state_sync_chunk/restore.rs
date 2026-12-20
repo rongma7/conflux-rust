@@ -4,35 +4,29 @@
 
 use crate::sync::state::storage::{Chunk, ChunkKey};
 use cfx_storage::{
-    FullSyncVerifier, Result as StorageResult, SnapshotDbManagerSqlite,
-    SnapshotInfo, StorageManager,
+    Error as StorageError, NodeStorage, Result as StorageResult, SnapshotInfo,
+    SnapshotRestore,
 };
-use primitives::{EpochId, MerkleHash, StateRoot};
+use primitives::{EpochId, StateRoot};
 use std::sync::Arc;
 
 pub struct Restorer {
     pub snapshot_epoch_id: EpochId,
-    pub snapshot_merkle_root: MerkleHash,
 
     /// The verifier for chunks.
     /// Initialized after receiving a valid manifest.
-    verifier: Option<FullSyncVerifier<SnapshotDbManagerSqlite>>,
+    verifier: Option<Box<dyn SnapshotRestore>>,
 }
 
 impl Restorer {
-    pub fn new(
-        snapshot_epoch_id: EpochId, snapshot_merkle_root: MerkleHash,
-    ) -> Self {
+    pub fn new(snapshot_epoch_id: EpochId) -> Self {
         Restorer {
             snapshot_epoch_id,
-            snapshot_merkle_root,
             verifier: None,
         }
     }
 
-    pub fn initialize_verifier(
-        &mut self, verifier: FullSyncVerifier<SnapshotDbManagerSqlite>,
-    ) {
+    pub fn initialize_verifier(&mut self, verifier: Box<dyn SnapshotRestore>) {
         self.verifier = Some(verifier);
     }
 
@@ -58,76 +52,24 @@ impl Restorer {
         }
     }
 
-    /// Start to restore chunks asynchronously.
+    /// Lands the restored snapshot in the storage once all chunks are in.
     pub fn finalize_restoration(
-        &mut self, state_manager: Arc<StorageManager>,
-        snapshot_info: SnapshotInfo,
+        &mut self, storage: Arc<dyn NodeStorage>, snapshot_info: SnapshotInfo,
         parent_snapshot_info: Option<SnapshotInfo>,
         synced_state_root: StateRoot,
     ) -> StorageResult<()> {
-        // Release temp snapshot db so it can be renamed on Windows.
-        // `self.verifier()` is never unwrapped, so it's safe to set it to None,
-        self.verifier = None;
-
-        let storage_manager = state_manager.get_storage_manager_arc();
-
-        let parent_snapshot = if let Some(snapshot_info) =
-            parent_snapshot_info.clone()
-        {
-            let snapshot_epoch_id = snapshot_info.get_snapshot_epoch_id();
-            if let Some(snapshot_info_in_db) =
-                storage_manager.get_snapshot_info_at_epoch(snapshot_epoch_id)
-            {
-                if snapshot_info.merkle_root != snapshot_info_in_db.merkle_root
-                    || snapshot_info.get_snapshot_epoch_id()
-                        != snapshot_info_in_db.get_snapshot_epoch_id()
-                {
-                    debug!("destroy snapshot {:?}", snapshot_epoch_id);
-                    storage_manager.destroy_snapshot(snapshot_epoch_id)?;
-                    Some(snapshot_info)
-                } else {
-                    None
-                }
-            } else {
-                Some(snapshot_info)
-            }
-        } else {
-            None
-        };
-
-        let mut snapshot_info_map_locked = storage_manager
-            .finalize_full_sync_snapshot(
-                &self.snapshot_epoch_id,
-                &self.snapshot_merkle_root,
-            )?;
-
-        if let Some(parent_snapshot) = parent_snapshot {
-            storage_manager.register_new_snapshot(
-                parent_snapshot,
-                &mut snapshot_info_map_locked,
-            )?;
-        }
-
-        let snapshot_height = snapshot_info.height;
-        storage_manager.register_new_snapshot(
-            snapshot_info.clone(),
-            &mut snapshot_info_map_locked,
-        )?;
-
-        // Must come after register_new_snapshot: the index entry refers to
-        // the snapshot just registered. This is the only index write a synced
-        // epoch gets, since State::commit never runs for one.
-        storage_manager.register_synced_snapshot_state(
-            &self.snapshot_epoch_id,
-            &snapshot_info,
-            &synced_state_root,
-        )?;
-
-        // Tell the storage engine that its startup self check, which ran
-        // before this sync, no longer describes the disk.
-        storage_manager.note_synced_snapshot(snapshot_height);
-
-        debug!("Completed snapshot restoration.");
-        Ok(())
+        let restore = self.verifier.take().ok_or_else(|| {
+            StorageError::Msg(format!(
+                "snapshot restore of {:?} finalized without a restore in \
+                 progress",
+                self.snapshot_epoch_id
+            ))
+        })?;
+        storage.finish_snapshot_restore(
+            restore,
+            snapshot_info,
+            parent_snapshot_info,
+            synced_state_root,
+        )
     }
 }

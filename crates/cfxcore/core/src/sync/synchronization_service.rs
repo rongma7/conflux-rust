@@ -14,7 +14,7 @@ use crate::{
     },
     ConsensusGraph, NodeType,
 };
-use cfx_storage::StorageManager;
+use cfx_storage::NodeStorage;
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use network::{NetworkService, ProtocolId};
@@ -37,7 +37,7 @@ impl SynchronizationService {
         protocol_config: ProtocolConfiguration,
         state_sync_config: StateSyncConfiguration,
         initial_sync_phase: SyncPhaseType, light_provider: Arc<LightProvider>,
-        consensus: Arc<ConsensusGraph>, storage: Arc<StorageManager>,
+        consensus: Arc<ConsensusGraph>, storage: Arc<dyn NodeStorage>,
     ) -> Self {
         let sync_handler = Arc::new(SynchronizationProtocolHandler::new(
             node_type,

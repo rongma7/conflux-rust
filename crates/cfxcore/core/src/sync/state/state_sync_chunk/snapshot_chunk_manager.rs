@@ -6,9 +6,7 @@ use crate::sync::{
     },
     synchronization_state::PeerFilter,
 };
-use cfx_storage::{
-    FullSyncVerifier, Result as StorageResult, SnapshotInfo, TrieProof,
-};
+use cfx_storage::{Result as StorageResult, SnapshotInfo, TrieProof};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use network::node_table::NodeId;
 use primitives::StateRoot;
@@ -46,22 +44,13 @@ impl SnapshotChunkManager {
         active_peers: HashSet<NodeId>, config: SnapshotChunkConfig,
         synced_state_root: StateRoot,
     ) -> StorageResult<Self> {
-        let mut restorer = Restorer::new(
-            *snapshot_candidate.get_snapshot_epoch_id(),
-            snapshot_info.merkle_root,
-        );
+        let mut restorer =
+            Restorer::new(*snapshot_candidate.get_snapshot_epoch_id());
 
-        let verifier = FullSyncVerifier::new(
-            chunk_boundaries.len() + 1,
+        let verifier = ctx.manager.storage.begin_snapshot_restore(
+            &snapshot_info,
             chunk_boundaries.clone(),
             chunk_boundary_proofs.clone(),
-            snapshot_info.merkle_root,
-            ctx.manager
-                .storage
-                .get_storage_manager()
-                .get_snapshot_db_manager(),
-            snapshot_info.get_snapshot_epoch_id(),
-            snapshot_info.height,
         )?;
 
         restorer.initialize_verifier(verifier);

@@ -13,6 +13,7 @@ cfxstore = { workspace = true }
 cfx-executor = { workspace = true }
 cfx-statedb = { workspace = true }
 cfx-storage = { workspace = true }
+cfx-internal-common = { workspace = true }
 cfx-vm-types = { workspace = true }
 app_dirs = { workspace = true }
 dir = { workspace = true }

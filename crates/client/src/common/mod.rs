@@ -20,11 +20,12 @@ use threadpool::ThreadPool;
 
 use blockgen::BlockGenerator;
 use cfx_executor::machine::{Machine, VmFactory};
+use cfx_internal_common::StateRootWithAuxInfo;
 use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };
 use cfx_rpc_cfx_types::apis::ApiSet;
-use cfx_storage::{OpenOptions, StorageManager};
+use cfx_storage::{NodeStorage, StorageEngine, StorageManager};
 use cfx_tasks::TaskManager;
 use cfx_types::{address_util::AddressUtil, Address, Space, U256};
 pub use cfxcore::pos::pos::PosDropHandle;
@@ -136,7 +137,7 @@ pub fn initialize_common_modules(
         Arc<SecretStore>,
         HashMap<Address, U256>,
         Arc<BlockDataManager>,
-        Arc<StorageManager>,
+        Arc<dyn NodeStorage>,
         Arc<PowComputer>,
         Arc<PosVerifier>,
         Arc<TransactionPool>,
@@ -237,8 +238,11 @@ pub fn initialize_common_modules(
     let pow = Arc::new(PowComputer::new(pow_config.use_octopus()));
 
     let secret_store = Arc::new(SecretStore::new());
-    let storage_manager = Arc::new(
-        StorageManager::new(conf.storage_config(&node_type))
+    let storage_config = conf.storage_config(&node_type);
+    let snapshot_epoch_count =
+        storage_config.consensus_param.snapshot_epoch_count;
+    let concrete_storage_manager = Arc::new(
+        StorageManager::new(storage_config)
             .expect("Failed to initialize storage."),
     );
 
@@ -246,7 +250,7 @@ pub fn initialize_common_modules(
     // binary which has that index. The state roots live in the ledger db,
     // which is consensus schema, so the lookup is passed in from here.
     // Must run before the genesis commit, which is the first index write.
-    if storage_manager
+    if concrete_storage_manager
         .needs_state_index_migration()
         .map_err(|e| format!("Failed to read the state index: {}", e))?
     {
@@ -255,7 +259,7 @@ pub fn initialize_common_modules(
             pow.clone(),
             conf.data_mananger_config().db_type,
         );
-        storage_manager
+        concrete_storage_manager
             .migrate_state_index(&|epoch_id| {
                 commitment_rows
                     .epoch_execution_commitment_from_db(epoch_id)
@@ -265,6 +269,8 @@ pub fn initialize_common_modules(
             })
             .map_err(|e| format!("Failed to rebuild the state index: {}", e))?;
     }
+
+    let storage_manager: Arc<dyn NodeStorage> = concrete_storage_manager;
 
     {
         let storage_manager_log_weak_ptr = Arc::downgrade(&storage_manager);
@@ -350,7 +356,7 @@ pub fn initialize_common_modules(
     let machine = Arc::new(Machine::new_with_builtin(conf.common_params(), vm));
 
     let genesis_block = genesis_block(
-        &storage_manager,
+        &(storage_manager.clone() as Arc<dyn StorageEngine>),
         genesis_accounts.clone(),
         GENESIS_ACCOUNT_ADDRESS,
         U256::zero(),
@@ -376,21 +382,15 @@ pub fn initialize_common_modules(
         cache_config,
         Arc::new(genesis_block),
         ledger_db.clone(),
-        storage_manager
-            .config()
-            .consensus_param
-            .snapshot_epoch_count,
+        snapshot_epoch_count,
         || {
-            storage_manager
-                .open_layered_state(
-                    &genesis_hash,
-                    OpenOptions::new(),
-                    /* open_mpt_snapshot = */ false,
-                )
-                .unwrap()
-                .expect("the true genesis state was just committed")
-                .get_state_root()
-                .unwrap()
+            StateRootWithAuxInfo::from_state_root(
+                storage_manager
+                    .clone()
+                    .state_root(&genesis_hash)
+                    .unwrap()
+                    .expect("the true genesis state was just committed"),
+            )
         },
         worker_thread_pool,
         conf.data_mananger_config(),
@@ -526,7 +526,7 @@ pub fn initialize_not_light_node_modules(
 ) -> Result<
     (
         Arc<BlockDataManager>,
-        Arc<StorageManager>,
+        Arc<dyn NodeStorage>,
         Arc<PowComputer>,
         Arc<TransactionPool>,
         Arc<ConsensusGraph>,
@@ -600,7 +600,7 @@ pub fn initialize_not_light_node_modules(
                 // Note `db_manager` is not wrapped in Arc, so it will still be included
                 // in `data_man_size`.
                 let data_manager_db_cache_size = data_man.db_manager.size_of(&mut ops) / mb;
-                let storage_manager_size = storage_manager.size_of(&mut ops) / mb;
+                let storage_manager_size = storage_manager.heap_size(&mut ops) / mb;
                 let data_man_size = data_man.size_of(&mut ops) / mb;
                 let tx_pool_size = txpool.size_of(&mut ops) / mb;
                 let consensus_graph_size = consensus.size_of(&mut ops) / mb;

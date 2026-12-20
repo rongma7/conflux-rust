@@ -54,7 +54,7 @@ use cfx_statedb::{
     },
     StateDbExt,
 };
-use cfx_storage::{OpenOptions, StorageManager};
+use cfx_storage::NodeStorage;
 use cfx_types::{
     Address, AddressSpaceUtil, BigEndianHash, Space, H160, H256, H520, U128,
     U256, U64,
@@ -111,9 +111,9 @@ struct BlockExecInfo {
 pub struct CfxHandler {
     pub config: RpcImplConfiguration,
     pub consensus: SharedConsensusGraph,
-    /// The storage engine as the concrete type: `cfx_getStorageRoot` answers
-    /// per layer, which only the concrete storage engine serves.
-    pub storage_engine: Arc<StorageManager>,
+    /// The node's storage: `cfx_getStorageRoot` answers per layer, which
+    /// the provable state of an epoch serves.
+    pub storage_engine: Arc<dyn NodeStorage>,
     pub sync: SharedSynchronizationService,
     pub tx_pool: SharedTransactionPool,
     pub accounts: Arc<AccountProvider>,
@@ -126,7 +126,7 @@ pub struct CfxHandler {
 impl CfxHandler {
     pub fn new(
         config: RpcImplConfiguration, consensus: SharedConsensusGraph,
-        storage_engine: Arc<StorageManager>,
+        storage_engine: Arc<dyn NodeStorage>,
         sync: SharedSynchronizationService, tx_pool: SharedTransactionPool,
         accounts: Arc<AccountProvider>, pos_handler: Arc<PosVerifier>,
         block_gen: BlockGeneratorTestApi,
@@ -870,11 +870,8 @@ impl CfxRpcServer for CfxHandler {
             .get_state_epoch_hash_by_epoch_number(epoch_num, "epoch_num")?;
         let state = self
             .storage_engine
-            .open_layered_state(
-                &epoch_hash,
-                OpenOptions::new().with_try_open(true),
-                /* open_mpt_snapshot = */ true,
-            )
+            .clone()
+            .open_provable(&epoch_hash)
             .map_err(into_rpc_err)?
             .ok_or_else(|| {
                 into_rpc_err(CoreError::Msg(format!(

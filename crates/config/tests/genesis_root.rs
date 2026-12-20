@@ -10,7 +10,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use cfx_config::Configuration;
 use cfx_executor::machine::{Machine, VmFactory};
 use cfx_parameters::genesis::GENESIS_ACCOUNT_ADDRESS;
-use cfx_storage::StorageManager;
+use cfx_storage::{StorageEngine, StorageManager};
 use cfx_types::{H256, U256};
 use cfxcore::{
     genesis_block::{default as genesis_default, genesis_block},
@@ -148,7 +148,7 @@ fn build(case: &Case) -> (H256, H256) {
     let mut conf = case.conf.clone();
     conf.raw_conf.conflux_data_dir = dir.to_str().unwrap().to_string();
 
-    let storage_manager = Arc::new(
+    let storage_manager: Arc<dyn StorageEngine> = Arc::new(
         StorageManager::new(conf.storage_config(&case.node_type))
             .expect("failed to initialize storage"),
     );

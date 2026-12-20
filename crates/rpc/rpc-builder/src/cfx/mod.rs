@@ -18,7 +18,7 @@ use cfx_rpc_cfx_impl::{
     TestHandler, TraceHandler, TxPoolHandler,
 };
 use cfx_rpc_cfx_types::RpcImplConfiguration;
-use cfx_storage::StorageManager;
+use cfx_storage::NodeStorage;
 use cfx_tasks::TaskExecutor;
 use cfxcore::{
     block_data_manager::BlockDataManager, consensus::pos_handler::PosVerifier,
@@ -50,7 +50,7 @@ pub const DEFAULT_WS_PORT: u16 = 12538;
 pub struct RpcModuleBuilder {
     rpc_impl_config: RpcImplConfiguration,
     consensus: SharedConsensusGraph,
-    storage_engine: Arc<StorageManager>,
+    storage_engine: Arc<dyn NodeStorage>,
     sync: SharedSynchronizationService,
     tx_pool: SharedTransactionPool,
     executor: TaskExecutor,
@@ -68,7 +68,7 @@ pub struct RpcModuleBuilder {
 impl RpcModuleBuilder {
     pub fn new(
         rpc_impl_config: RpcImplConfiguration, consensus: SharedConsensusGraph,
-        storage_engine: Arc<StorageManager>,
+        storage_engine: Arc<dyn NodeStorage>,
         sync: SharedSynchronizationService, tx_pool: SharedTransactionPool,
         executor: TaskExecutor, data_man: Arc<BlockDataManager>,
         network: Arc<NetworkService>, pos_handler: Arc<PosVerifier>,
@@ -153,7 +153,7 @@ impl RpcModuleBuilder {
 pub struct RpcRegistryInner {
     rpc_impl_config: RpcImplConfiguration,
     consensus: SharedConsensusGraph,
-    storage_engine: Arc<StorageManager>,
+    storage_engine: Arc<dyn NodeStorage>,
     sync: SharedSynchronizationService,
     tx_pool: SharedTransactionPool,
     executor: TaskExecutor,
@@ -172,7 +172,7 @@ pub struct RpcRegistryInner {
 impl RpcRegistryInner {
     pub fn new(
         rpc_impl_config: RpcImplConfiguration, consensus: SharedConsensusGraph,
-        storage_engine: Arc<StorageManager>,
+        storage_engine: Arc<dyn NodeStorage>,
         sync: SharedSynchronizationService, tx_pool: SharedTransactionPool,
         executor: TaskExecutor, data_man: Arc<BlockDataManager>,
         network: Arc<NetworkService>, pos_handler: Arc<PosVerifier>,

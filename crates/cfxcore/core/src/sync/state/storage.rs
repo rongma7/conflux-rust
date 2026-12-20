@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::sync::Error;
-use cfx_storage::{StorageManager, TrieProof};
+use cfx_storage::{NodeStorage, TrieProof};
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use primitives::{EpochId, MerkleHash};
@@ -197,7 +197,7 @@ impl RangedManifest {
 
     pub fn load(
         snapshot_to_sync: &SnapshotSyncCandidate, start_key: Option<Vec<u8>>,
-        storage_manager: &StorageManager, chunk_size: u64, max_chunks: usize,
+        storage: &dyn NodeStorage, chunk_size: u64, max_chunks: usize,
     ) -> Result<Option<(RangedManifest, MerkleHash)>, Error> {
         let snapshot_epoch_id = match snapshot_to_sync {
             SnapshotSyncCandidate::FullSync {
@@ -209,14 +209,12 @@ impl RangedManifest {
             snapshot_epoch_id, start_key
         );
 
-        let Some(slice) = storage_manager
-            .get_storage_manager()
-            .slice_snapshot_for_manifest(
-                snapshot_epoch_id,
-                start_key.as_ref().map(|key| key.as_slice()),
-                chunk_size,
-                max_chunks,
-            )?
+        let Some(slice) = storage.slice_snapshot_for_manifest(
+            snapshot_epoch_id,
+            start_key.as_ref().map(|key| key.as_slice()),
+            chunk_size,
+            max_chunks,
+        )?
         else {
             debug!(
                 "failed to load manifest, cannot find snapshot {:?}",
@@ -305,7 +303,7 @@ impl Chunk {
 
     pub fn load(
         snapshot_epoch_id: &H256, chunk_key: &ChunkKey,
-        storage_manager: &StorageManager, max_chunk_size: u64,
+        storage: &dyn NodeStorage, max_chunk_size: u64,
     ) -> Result<Option<Chunk>, Error> {
         debug!(
             "begin to load chunk, snapshot_epoch_id = {:?}, key = {:?}",
@@ -319,14 +317,12 @@ impl Chunk {
 
         // The size limit stays on this side: it caps what a peer may ask for,
         // not what the storage engine can read.
-        let Some(kv_chunk) = storage_manager
-            .get_storage_manager()
-            .load_snapshot_kv_range(
-                snapshot_epoch_id,
-                lower_bound_incl.as_slice(),
-                upper_bound_excl,
-                max_chunk_size,
-            )?
+        let Some(kv_chunk) = storage.load_snapshot_kv_range(
+            snapshot_epoch_id,
+            lower_bound_incl.as_slice(),
+            upper_bound_excl,
+            max_chunk_size,
+        )?
         else {
             debug!(
                 "failed to load chunk, cannot find snapshot by checkpoint {:?}",

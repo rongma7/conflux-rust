@@ -39,14 +39,14 @@ use crate::{
     verification::{compute_epoch_receipt_proof, compute_transaction_proof},
     TransactionPool,
 };
-use cfx_internal_common::{ChainIdParamsDeprecated, StateRootWithAuxInfo};
+use cfx_internal_common::ChainIdParamsDeprecated;
 use cfx_parameters::light::{
     MAX_EPOCHS_TO_SEND, MAX_HEADERS_TO_SEND, MAX_ITEMS_TO_SEND,
     MAX_TXS_TO_SEND, MAX_WITNESSES_TO_SEND,
 };
 use cfx_storage::{
-    OpenOptions, StateProof, StorageManager,
-    StorageRootProof as EngineStorageRootProof, StorageState as State,
+    NodeStorage, ProvableState, StateProof,
+    StorageRootProof as EngineStorageRootProof,
 };
 use cfx_types::{Address, AddressSpaceUtil, H256};
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
@@ -58,8 +58,8 @@ use network::{
 };
 use parking_lot::RwLock;
 use primitives::{
-    SignedTransaction, StorageKeyWithSpace, StorageRoot, TransactionIndex,
-    TransactionWithSignature,
+    SignedTransaction, StateRoot, StorageKeyWithSpace, StorageRoot,
+    TransactionIndex, TransactionWithSignature,
 };
 use rand::prelude::SliceRandom;
 use rlp::Rlp;
@@ -100,11 +100,10 @@ pub struct Provider {
     // shared transaction pool
     tx_pool: Arc<TransactionPool>,
 
-    /// The storage engine as the concrete type rather than the interface,
-    /// because merkle proof generation is specific to the concrete storage
-    /// engine.
+    /// The node's storage, which serves the states and proofs the light
+    /// protocol answers with.
     #[ignore_malloc_size_of = "the storage engine is measured through the handle the client keeps"]
-    storage: Arc<StorageManager>,
+    storage: Arc<dyn NodeStorage>,
 
     throttling_config_file: Option<String>,
 }
@@ -113,7 +112,7 @@ impl Provider {
     pub fn new(
         consensus: SharedConsensusGraph, graph: Arc<SynchronizationGraph>,
         network: Weak<NetworkService>, tx_pool: Arc<TransactionPool>,
-        storage: Arc<StorageManager>, throttling_config_file: Option<String>,
+        storage: Arc<dyn NodeStorage>, throttling_config_file: Option<String>,
         node_type: NodeType,
     ) -> Self {
         let ledger = LedgerInfo::new(consensus.clone());
@@ -134,14 +133,10 @@ impl Provider {
     }
 
     #[inline]
-    fn state_of(&self, epoch: u64) -> Result<State> {
+    fn state_of(&self, epoch: u64) -> Result<Box<dyn ProvableState>> {
         let pivot = self.ledger.pivot_hash_of(epoch)?;
 
-        let state = self.storage.open_layered_state(
-            &pivot,
-            OpenOptions::new().with_try_open(true),
-            /* open_mpt_snapshot = */ true,
-        );
+        let state = self.storage.clone().open_provable(&pivot);
 
         match state {
             Ok(Some(state)) => Ok(state),
@@ -155,8 +150,8 @@ impl Provider {
     }
 
     #[inline]
-    fn state_root_of(&self, epoch: u64) -> Result<StateRootWithAuxInfo> {
-        match self.state_of(epoch)?.get_state_root() {
+    fn state_root_of(&self, epoch: u64) -> Result<StateRoot> {
+        match self.state_of(epoch)?.state_root() {
             Ok(root) => Ok(root),
             Err(e) => {
                 bail!(Error::InternalError(format!(
@@ -560,7 +555,7 @@ impl Provider {
             .into_iter()
             .take(MAX_ITEMS_TO_SEND)
             .map::<Result<_>, _>(|epoch| {
-                let state_root = self.state_root_of(epoch)?.state_root;
+                let state_root = self.state_root_of(epoch)?;
                 Ok(StateRootWithEpoch { epoch, state_root })
             });
 
@@ -583,15 +578,12 @@ impl Provider {
         let snapshot_epoch_count = self.ledger.snapshot_epoch_count() as u64;
 
         // state root in current snapshot period
-        let state_root = self.state_root_of(key.epoch)?.state_root;
+        let state_root = self.state_root_of(key.epoch)?;
 
         // state root in previous snapshot period
         let prev_snapshot_state_root = match key.epoch {
             e if e <= snapshot_epoch_count => None,
-            _ => Some(
-                self.state_root_of(key.epoch - snapshot_epoch_count)?
-                    .state_root,
-            ),
+            _ => Some(self.state_root_of(key.epoch - snapshot_epoch_count)?),
         };
 
         // state entry and state proof
@@ -927,15 +919,12 @@ impl Provider {
         let snapshot_epoch_count = self.ledger.snapshot_epoch_count() as u64;
 
         // state root in current snapshot period
-        let state_root = self.state_root_of(key.epoch)?.state_root;
+        let state_root = self.state_root_of(key.epoch)?;
 
         // state root in previous snapshot period
         let prev_snapshot_state_root = match key.epoch {
             e if e <= snapshot_epoch_count => None,
-            _ => Some(
-                self.state_root_of(key.epoch - snapshot_epoch_count)?
-                    .state_root,
-            ),
+            _ => Some(self.state_root_of(key.epoch - snapshot_epoch_count)?),
         };
 
         // storage root and merkle proof

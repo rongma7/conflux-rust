@@ -6,14 +6,16 @@ use parking_lot::Mutex;
 use rand_08::{prelude::StdRng, SeedableRng};
 use threadpool::ThreadPool;
 
-use cfx_internal_common::ChainIdParamsInner;
+use cfx_internal_common::{ChainIdParamsInner, StateRootWithAuxInfo};
 use cfx_parameters::{
     block::{MAX_BLOCK_SIZE_IN_BYTES, REFEREE_DEFAULT_BOUND},
     consensus::{GENESIS_GAS_LIMIT, TRANSACTION_DEFAULT_EPOCH_BOUND},
     tx_pool::TXPOOL_DEFAULT_NONCE_BITS,
     WORKER_COMPUTATION_PARALLELISM,
 };
-use cfx_storage::{OpenOptions, StorageConfiguration, StorageManager};
+use cfx_storage::{
+    NodeStorage, StorageConfiguration, StorageEngine, StorageManager,
+};
 use cfx_types::{
     address_util::AddressUtil, Address, AddressSpaceUtil, AllChainID, H256,
     U256,
@@ -109,7 +111,7 @@ pub fn create_simple_block(
 
 pub fn initialize_data_manager(
     db_dir: &str, dbtype: DbType, pow: Arc<PowComputer>, vm: VmFactory,
-) -> (Arc<BlockDataManager>, Arc<Block>, Arc<StorageManager>) {
+) -> (Arc<BlockDataManager>, Arc<Block>, Arc<dyn NodeStorage>) {
     let ledger_db = db::open_database(
         db_dir,
         &db::db_config(
@@ -128,7 +130,7 @@ pub fn initialize_data_manager(
         WORKER_COMPUTATION_PARALLELISM,
     )));
 
-    let storage_manager = Arc::new(
+    let storage_manager: Arc<dyn NodeStorage> = Arc::new(
         StorageManager::new(StorageConfiguration::new_default(
             db_dir,
             cfx_parameters::consensus::SNAPSHOT_EPOCHS_CAPACITY,
@@ -148,7 +150,7 @@ pub fn initialize_data_manager(
     let machine = Arc::new(Machine::new_with_builtin(Default::default(), vm));
 
     let genesis_block = Arc::new(genesis_block(
-        &storage_manager,
+        &(storage_manager.clone() as Arc<dyn StorageEngine>),
         genesis_accounts,
         Address::from_str("1000000000000000000000000000000000000008").unwrap(),
         U256::from(10),
@@ -169,16 +171,13 @@ pub fn initialize_data_manager(
         ledger_db.clone(),
         cfx_parameters::consensus::SNAPSHOT_EPOCHS_CAPACITY,
         || {
-            storage_manager
-                .open_layered_state(
-                    &genesis_hash,
-                    OpenOptions::new(),
-                    /* open_mpt_snapshot = */ false,
-                )
-                .unwrap()
-                .expect("the true genesis state was just committed")
-                .get_state_root()
-                .unwrap()
+            StateRootWithAuxInfo::from_state_root(
+                storage_manager
+                    .clone()
+                    .state_root(&genesis_hash)
+                    .unwrap()
+                    .expect("the true genesis state was just committed"),
+            )
         },
         worker_thread_pool,
         DataManagerConfiguration::new(
@@ -194,9 +193,9 @@ pub fn initialize_data_manager(
 }
 
 pub fn initialize_synchronization_graph_with_data_manager(
-    data_man: Arc<BlockDataManager>, storage: Arc<StorageManager>, beta: u64,
-    h: u64, tcr: u64, tcb: u64, era_epoch_count: u64, pow: Arc<PowComputer>,
-    vm: VmFactory,
+    data_man: Arc<BlockDataManager>, storage: Arc<dyn StorageEngine>,
+    beta: u64, h: u64, tcr: u64, tcb: u64, era_epoch_count: u64,
+    pow: Arc<PowComputer>, vm: VmFactory,
 ) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
     let mut params = CommonParams::default();
     params.transition_heights.cip1559 = u64::MAX;
@@ -325,7 +324,7 @@ pub fn initialize_synchronization_graph(
     Arc<ConsensusGraph>,
     Arc<BlockDataManager>,
     Arc<Block>,
-    Arc<StorageManager>,
+    Arc<dyn NodeStorage>,
 ) {
     let vm = VmFactory::new(1024 * 32);
     let pow = Arc::new(PowComputer::new(true));

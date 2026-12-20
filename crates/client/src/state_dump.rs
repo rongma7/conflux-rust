@@ -3,7 +3,7 @@ use cfx_config::Configuration;
 use cfx_rpc_eth_types::{AccountState, StateDump, EOA_STORAGE_ROOT_H256};
 use cfx_rpc_primitives::Bytes;
 use cfx_statedb::StateDbGeneric;
-use cfx_storage::{OpenOptions, StateExport, StorageView};
+use cfx_storage::ExportableState;
 use cfx_types::{Address, Space, H256, U256};
 use cfxcore::NodeType;
 use chrono::Utc;
@@ -45,7 +45,7 @@ pub fn dump_whole_state(
 
     // This path only does prefix reads, which the export handle serves as a
     // `StorageView`, so it can go through `StateDb`.
-    let mut state_db = StateDbGeneric::new_readonly(Box::new(export));
+    let mut state_db = StateDbGeneric::new_readonly(export);
 
     let accounts =
         export_space_accounts(&mut state_db, Space::Ethereum, config)
@@ -73,7 +73,7 @@ pub fn iterate_dump_whole_state<F: Fn(AccountState)>(
         prepare_state_export(conf, exit_cond_var, config)?;
 
     export_space_accounts_with_callback(
-        &mut export,
+        export.as_mut(),
         Space::Ethereum,
         config,
         callback,
@@ -84,13 +84,12 @@ pub fn iterate_dump_whole_state<F: Fn(AccountState)>(
 }
 
 /// Open the state to export. A callback driven full traversal needs more than
-/// a `StorageView` read, so the storage engine hands back a concrete export
-/// handle and picks between the layered state and the single MPT replica
-/// itself.
+/// a `StorageView` read, so the storage engine hands back an export handle
+/// and picks how to serve it itself.
 fn prepare_state_export(
     conf: &mut Configuration, exit_cond_var: Arc<(Mutex<bool>, Condvar)>,
     config: &StateDumpConfig,
-) -> Result<(StateExport, H256), String> {
+) -> Result<(Box<dyn ExportableState>, H256), String> {
     println("Preparing state...");
     let (
         _data_man,
@@ -138,12 +137,7 @@ fn prepare_state_export(
     let state_root = block.pivot_header.deferred_state_root();
 
     let export = state_manager
-        .open_state_for_export(
-            &epoch_hash,
-            OpenOptions::new()
-                .with_try_open(true)
-                .with_space(Some(Space::Ethereum)),
-        )
+        .open_exportable(&epoch_hash, Some(Space::Ethereum))
         .map_err(|e| e.to_string())?
         .ok_or("Failed to get state")?;
 
@@ -258,7 +252,7 @@ fn export_space_accounts(
 }
 
 pub fn export_space_accounts_with_callback<F: Fn(AccountState)>(
-    state: &mut StateExport, space: Space, config: &StateDumpConfig,
+    state: &mut dyn ExportableState, space: Space, config: &StateDumpConfig,
     callback: F,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println("Start to iterate state...");
@@ -323,8 +317,8 @@ pub fn export_space_accounts_with_callback<F: Fn(AccountState)>(
 
 #[allow(unused)]
 fn get_account_state(
-    state: &mut StateExport, account: &Account, config: &StateDumpConfig,
-    space: Space,
+    state: &mut dyn ExportableState, account: &Account,
+    config: &StateDumpConfig, space: Space,
 ) -> Result<AccountState, Box<dyn std::error::Error>> {
     let address = account.address();
 
@@ -371,7 +365,7 @@ fn get_account_state(
 }
 
 fn get_contract_storage(
-    state: &mut StateExport, address: &Address, space: Space,
+    state: &mut dyn ExportableState, address: &Address, space: Space,
     config: &StateDumpConfig,
 ) -> Result<BTreeMap<H256, U256>, Box<dyn std::error::Error>> {
     let mut storage: BTreeMap<H256, U256> = Default::default();

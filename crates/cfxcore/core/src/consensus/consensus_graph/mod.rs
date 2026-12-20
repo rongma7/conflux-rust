@@ -29,7 +29,7 @@ use crate::{
 };
 
 use cfx_executor::spec::CommonParams;
-use cfx_storage::{StorageEngine, StorageManager};
+use cfx_storage::StorageEngine;
 
 use super::config::ConsensusConfig;
 
@@ -98,7 +98,7 @@ impl ConsensusGraph {
     pub fn with_era_genesis(
         conf: ConsensusConfig, txpool: SharedTransactionPool,
         statistics: SharedStatistics, data_man: Arc<BlockDataManager>,
-        storage: Arc<StorageManager>, pow_config: ProofOfWorkConfig,
+        storage: Arc<dyn StorageEngine>, pow_config: ProofOfWorkConfig,
         pow: Arc<PowComputer>, era_genesis_block_hash: &H256,
         era_stable_block_hash: &H256, notifications: Arc<Notifications>,
         execution_conf: ConsensusExecutionConfiguration,
@@ -169,7 +169,7 @@ impl ConsensusGraph {
     pub fn new(
         conf: ConsensusConfig, txpool: SharedTransactionPool,
         statistics: SharedStatistics, data_man: Arc<BlockDataManager>,
-        storage: Arc<StorageManager>, pow_config: ProofOfWorkConfig,
+        storage: Arc<dyn StorageEngine>, pow_config: ProofOfWorkConfig,
         pow: Arc<PowComputer>, notifications: Arc<Notifications>,
         execution_conf: ConsensusExecutionConfiguration,
         verification_conf: VerificationConfig, node_type: NodeType,

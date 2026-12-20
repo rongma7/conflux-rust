@@ -34,39 +34,32 @@ impl Handleable for StateSyncCandidateRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
         let mut supported_candidates =
             Vec::with_capacity(self.candidates.len());
-        let storage_manager = ctx.manager.storage.get_storage_manager();
+        let storage = &ctx.manager.storage;
         for candidate in self.candidates {
             match candidate {
                 SnapshotSyncCandidate::FullSync {
                     height,
                     snapshot_epoch_id,
-                } => {
-                    match storage_manager
-                        .get_snapshot_info_at_epoch(&snapshot_epoch_id)
-                    {
-                        Some(snapshot_info) => {
-                            if snapshot_info.height == height {
-                                supported_candidates.push(
-                                    SnapshotSyncCandidate::FullSync {
-                                        height,
-                                        snapshot_epoch_id,
-                                    },
-                                );
-                            } else {
-                                warn!(
+                } => match storage.snapshot_height(&snapshot_epoch_id) {
+                    Some(local_height) => {
+                        if local_height == height {
+                            supported_candidates.push(
+                                SnapshotSyncCandidate::FullSync {
+                                    height,
+                                    snapshot_epoch_id,
+                                },
+                            );
+                        } else {
+                            warn!(
                                     "Invalid SnapshotSyncCandidate, height unmatch: get {:?}, \
                                     local_height of the snapshot is {}",
-                                    candidate, snapshot_info.height);
-                            }
-                        }
-                        None => {
-                            debug!(
-                                "Requested snapshot not exist: {:?}",
-                                candidate
-                            );
+                                    candidate, local_height);
                         }
                     }
-                }
+                    None => {
+                        debug!("Requested snapshot not exist: {:?}", candidate);
+                    }
+                },
             }
         }
         ctx.send_response(&StateSyncCandidateResponse {
