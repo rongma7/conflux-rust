@@ -16,3 +16,4 @@ serde = { workspace = true }
 
 [dev-dependencies]
 primitives = { workspace = true, features = ["test_no_account_length_check"] }
+tikv-jemallocator = { workspace = true }

@@ -2098,6 +2098,7 @@ dependencies = [
  "primitives",
  "rlp 0.6.1",
  "serde",
+ "tikv-jemallocator",
 ]
 
 [[package]]
