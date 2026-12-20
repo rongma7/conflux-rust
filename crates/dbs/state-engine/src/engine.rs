@@ -1,0 +1,715 @@
+// Copyright 2019 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    leaves::FlatLeaves,
+    meta::MetaDb,
+    record::EpochRecord,
+    view::{EmptyView, EpochView},
+};
+use cfx_state_trie::{
+    delta_key::{
+        delta_mpt_padding, storage_key_from_delta_mpt_key,
+        to_delta_mpt_key_bytes, GENESIS_DELTA_MPT_KEY_PADDING,
+    },
+    snapshot::SnapshotStore,
+    TrieVersion,
+};
+use cfx_storage::{
+    Changeset, CommitMeta, ConsensusRecoveryView, Error, OpenOptions,
+    RecoveryPlan, Result, StateConfirmedView, StorageEngine, StorageVersion,
+    StorageView,
+};
+use log::{debug, info, warn};
+use parking_lot::{Condvar, Mutex, RwLock};
+use primitives::{
+    EpochId, MerkleHash, StateRoot, StorageKeyWithSpace, MERKLE_NULL_NODE,
+    NULL_EPOCH,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+use storage2_flat::{CommitOutcome, FlatStore};
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// The engine keeps everything under this directory: `flat` (the
+    /// values), `snapshot` (the snapshot node table), `meta` (the epoch
+    /// records and the changeset log).
+    pub path: PathBuf,
+    /// N, the length of a snapshot period.
+    pub snapshot_epoch_count: u32,
+    /// How many periods below the confirmed height stay openable.
+    pub additional_maintained_snapshot_count: u32,
+    /// Block cache of the snapshot node table.
+    pub snapshot_cache_bytes: usize,
+    /// Never raise the history floor of the flat store: the state of every
+    /// confirmed epoch stays readable through it.
+    pub archive: bool,
+    /// Move the flat store's confirmed part up once the confirmed height is
+    /// this far above where it was last moved.
+    pub flat_confirm_interval: u64,
+}
+
+impl EngineConfig {
+    pub fn new(path: PathBuf, snapshot_epoch_count: u32) -> Self {
+        EngineConfig {
+            path,
+            snapshot_epoch_count,
+            additional_maintained_snapshot_count: 1,
+            snapshot_cache_bytes: 1 << 30,
+            archive: false,
+            flat_confirm_interval: 1000,
+        }
+    }
+}
+
+/// The state engine: values in the flat store (①), the delta and
+/// intermediate tries in memory (②), the snapshot trie as a node table
+/// (③), the changeset log (④) and the epoch records (⑤).
+pub struct StateEngine {
+    config: EngineConfig,
+    pub(crate) flat: Arc<FlatStore>,
+    snapshots: SnapshotStore,
+    meta: MetaDb,
+    pub(crate) tables: RwLock<Tables>,
+    /// Commits are serialized; so are collections against them.
+    commit_lock: Mutex<()>,
+    /// Snapshot versions being made, by the epoch they are the state of.
+    making: Mutex<HashMap<EpochId, Arc<Making>>>,
+    /// The confirmed height the flat store was last moved to.
+    flat_confirmed: AtomicU64,
+    flat_confirming: Arc<AtomicBool>,
+    /// The openable lower bound published by the last collection.
+    bound: AtomicU64,
+}
+
+#[derive(Default)]
+pub(crate) struct Tables {
+    pub records: HashMap<EpochId, Arc<EpochRecord>>,
+    /// The delta trie version each epoch left, for the epochs that can
+    /// still be opened or are an intermediate layer of one.
+    pub versions: HashMap<EpochId, TrieVersion>,
+}
+
+#[derive(Default)]
+struct Making {
+    result: Mutex<Option<std::result::Result<MerkleHash, String>>>,
+    done: Condvar,
+}
+
+fn err(msg: impl Into<String>) -> Error { Error::Msg(msg.into()) }
+
+/// The delta trie key of a plain key.
+fn delta_key(
+    key: &[u8], padding: &cfx_state_trie::delta_key::DeltaMptKeyPadding,
+) -> Vec<u8> {
+    to_delta_mpt_key_bytes(
+        &StorageKeyWithSpace::from_key_bytes_unchecked(key),
+        padding,
+    )
+}
+
+impl StateEngine {
+    pub fn open(config: EngineConfig) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&config.path)
+            .map_err(|e| err(format!("create {:?}: {}", config.path, e)))?;
+        let flat = FlatStore::open(&config.path.join("flat"))
+            .map_err(|e| err(e.to_string()))?;
+        let snapshots = SnapshotStore::open(
+            &config.path.join("snapshot"),
+            config.snapshot_cache_bytes,
+        )
+        .map_err(err)?;
+        if snapshots.version_ids().is_empty() {
+            // The snapshot of the first two periods is the empty state.
+            snapshots
+                .finish_bulk(
+                    NULL_EPOCH,
+                    cfx_state_trie::snapshot::RootParts::empty(),
+                )
+                .map_err(err)?;
+        }
+        let meta = MetaDb::open(&config.path.join("meta")).map_err(err)?;
+        let flat_confirmed = flat
+            .historical_tip()
+            .map_err(|e| err(e.to_string()))?
+            .map_or(0, |(_, h)| h);
+        let engine = StateEngine {
+            config,
+            flat: Arc::new(flat),
+            snapshots,
+            meta,
+            tables: Default::default(),
+            commit_lock: Mutex::new(()),
+            making: Default::default(),
+            flat_confirmed: AtomicU64::new(flat_confirmed),
+            flat_confirming: Default::default(),
+            bound: AtomicU64::new(0),
+        };
+        engine.load()?;
+        Ok(Arc::new(engine))
+    }
+
+    fn n(&self) -> u32 { self.config.snapshot_epoch_count }
+
+    /// Rebuild the delta trie versions from the log, period by period.
+    fn load(&self) -> Result<()> {
+        let started = Instant::now();
+        let mut records = self.meta.records().map_err(err)?;
+        records.sort_by_key(|(_, r)| r.height);
+        let mut tables = self.tables.write();
+        let mut replayed = 0usize;
+        for (epoch, record) in records {
+            // The first epoch of a period (its parent is its intermediate
+            // epoch) starts from an empty trie; the parent's record may be
+            // collected by then.
+            let base = match &record.parent {
+                None => Some(TrieVersion::new()),
+                Some(p) if *p == record.intermediate_id => {
+                    Some(TrieVersion::new())
+                }
+                Some(p) => tables.versions.get(p).cloned(),
+            };
+            let changeset = self.meta.changeset(&epoch).map_err(err)?;
+            if let (Some(mut version), Some(changeset)) = (base, changeset) {
+                for (k, v) in &changeset {
+                    version.insert(
+                        &delta_key(k, &record.delta_padding),
+                        v.clone().unwrap_or_default(),
+                    );
+                    replayed += 1;
+                }
+                if version.merkle_root() != record.delta_root {
+                    return Err(err(format!(
+                        "the log of epoch {:?} replays to a delta root other \
+                         than the recorded one",
+                        epoch
+                    )));
+                }
+                tables.versions.insert(epoch, version);
+            }
+            tables.records.insert(epoch, Arc::new(record));
+        }
+        info!(
+            "state engine: loaded {} epochs, {} delta tries, {} writes \
+             replayed in {:?}",
+            tables.records.len(),
+            tables.versions.len(),
+            replayed,
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    /// The record and delta version of an epoch that can be opened.
+    fn openable(
+        &self, epoch: &EpochId,
+    ) -> Result<Option<(Arc<EpochRecord>, TrieVersion, Option<TrieVersion>)>>
+    {
+        let found = {
+            let tables = self.tables.read();
+            let Some(record) = tables.records.get(epoch).cloned() else {
+                return Ok(None);
+            };
+            let Some(delta) = tables.versions.get(epoch).cloned() else {
+                return Ok(None);
+            };
+            let intermediate = match &record.intermediate_padding {
+                None => None,
+                Some(_) => match tables.versions.get(&record.intermediate_id) {
+                    Some(v) => Some(v.clone()),
+                    None => return Ok(None),
+                },
+            };
+            (record, delta, intermediate)
+        };
+        if !self
+            .flat
+            .is_readable(&epoch.0)
+            .map_err(|e| err(e.to_string()))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(found))
+    }
+
+    /// The root of snapshot version `id`, whose base is version `base`;
+    /// made now if it is not made yet.
+    fn snapshot_root(
+        self: &Arc<Self>, id: &EpochId, base: &EpochId,
+    ) -> std::result::Result<MerkleHash, String> {
+        if *id == NULL_EPOCH {
+            return Ok(MERKLE_NULL_NODE);
+        }
+        if let Some(root) = self.snapshots.root(id) {
+            return Ok(root);
+        }
+        let making = self.start_making(*id, *base);
+        let mut result = making.result.lock();
+        while result.is_none() {
+            making.done.wait(&mut result);
+        }
+        result.clone().unwrap()
+    }
+
+    /// Make snapshot version `id` on a thread of its own, unless it is
+    /// made or being made.
+    fn start_making(
+        self: &Arc<Self>, id: EpochId, base: EpochId,
+    ) -> Arc<Making> {
+        let mut making = self.making.lock();
+        if let Some(m) = making.get(&id) {
+            return m.clone();
+        }
+        let m = Arc::new(Making::default());
+        if let Some(root) = self.snapshots.root(&id) {
+            *m.result.lock() = Some(Ok(root));
+            return m;
+        }
+        making.insert(id, m.clone());
+        let engine = self.clone();
+        let task = m.clone();
+        std::thread::Builder::new()
+            .name("snapshot merge".into())
+            .spawn(move || {
+                let result = engine.make_snapshot(&id, &base);
+                if let Err(e) = &result {
+                    warn!(
+                        "state engine: making snapshot {:?} failed: {}",
+                        id, e
+                    );
+                }
+                *task.result.lock() = Some(result);
+                task.done.notify_all();
+                engine.making.lock().remove(&id);
+            })
+            .expect("spawn the snapshot merge thread");
+        m
+    }
+
+    /// Snapshot version `id` = version `base` with the delta trie `id` left
+    /// merged in. The leaves are read from the flat store at `base`.
+    fn make_snapshot(
+        &self, id: &EpochId, base: &EpochId,
+    ) -> std::result::Result<MerkleHash, String> {
+        let started = Instant::now();
+        let version = self
+            .tables
+            .read()
+            .versions
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("no delta trie of epoch {:?}", id))?;
+        let mut changes: Vec<(Vec<u8>, Option<Box<[u8]>>)> = version
+            .iter_prefix(&[])
+            .into_iter()
+            .map(|(k, v)| {
+                let key = storage_key_from_delta_mpt_key(&k).to_key_bytes();
+                (key, (!v.is_empty()).then_some(v))
+            })
+            .collect();
+        changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let collected = started.elapsed();
+        let leaves = FlatLeaves::new(&self.flat, base.0);
+        let report = self.snapshots.merge(base, *id, &changes, &leaves)?;
+        info!(
+            "state engine: snapshot {:?} made from {:?}: {} changes, root \
+             {:?}, {:?} (collect {:?}, merge {:?} of which leaves {} in \
+             {:?}, write {:?}), rows read {} written {} deleted {}",
+            id,
+            base,
+            changes.len(),
+            report.root,
+            started.elapsed(),
+            collected,
+            report.compute,
+            leaves.reads.load(Ordering::Relaxed),
+            std::time::Duration::from_nanos(
+                leaves.read_ns.load(Ordering::Relaxed)
+            ),
+            report.undo + report.write,
+            report.rows_read,
+            report.rows_written,
+            report.rows_deleted,
+        );
+        Ok(report.root)
+    }
+
+    /// Whether a snapshot version is made, for tests and measurements.
+    pub fn snapshot_made(&self, id: &EpochId) -> bool {
+        self.snapshots.root(id).is_some()
+    }
+
+    /// Wait until no snapshot version is being made.
+    pub fn wait_for_snapshots(&self) {
+        loop {
+            let pending: Vec<Arc<Making>> =
+                self.making.lock().values().cloned().collect();
+            if pending.is_empty() {
+                return;
+            }
+            for m in pending {
+                let mut result = m.result.lock();
+                while result.is_none() {
+                    m.done.wait(&mut result);
+                }
+            }
+        }
+    }
+
+    pub fn record(&self, epoch: &EpochId) -> Option<Arc<EpochRecord>> {
+        self.tables.read().records.get(epoch).cloned()
+    }
+
+    /// The layout the child of `parent` is committed in, and the delta
+    /// version it starts from.
+    fn child_layout(
+        self: &Arc<Self>, parent: StorageVersion,
+    ) -> Result<(EpochRecord, TrieVersion)> {
+        let StorageVersion::Epoch(p) = parent else {
+            return Ok((
+                EpochRecord {
+                    parent: None,
+                    height: 0,
+                    delta_height: 0,
+                    snapshot_id: NULL_EPOCH,
+                    snapshot_root: MERKLE_NULL_NODE,
+                    intermediate_id: NULL_EPOCH,
+                    intermediate_root: MERKLE_NULL_NODE,
+                    intermediate_padding: None,
+                    delta_padding: GENESIS_DELTA_MPT_KEY_PADDING.clone(),
+                    delta_root: MERKLE_NULL_NODE,
+                },
+                TrieVersion::new(),
+            ));
+        };
+        let (pr, pv) = {
+            let tables = self.tables.read();
+            match (tables.records.get(&p), tables.versions.get(&p)) {
+                (Some(r), Some(v)) => (r.clone(), v.clone()),
+                _ => {
+                    return Err(err(format!(
+                        "commit: the parent version {:?} is not available",
+                        parent
+                    )))
+                }
+            }
+        };
+        if pr.delta_height == self.n() {
+            // The child of a boundary epoch starts a period: the snapshot
+            // moves up to the parent's intermediate epoch, the parent's
+            // delta trie becomes the intermediate layer.
+            let snapshot_id = pr.intermediate_id;
+            let snapshot_root = self
+                .snapshot_root(&snapshot_id, &pr.snapshot_id)
+                .map_err(err)?;
+            let intermediate_root = pr.delta_root;
+            Ok((
+                EpochRecord {
+                    parent: Some(p),
+                    height: pr.height + 1,
+                    delta_height: 1,
+                    snapshot_id,
+                    snapshot_root,
+                    intermediate_id: p,
+                    intermediate_root,
+                    intermediate_padding: Some(pr.delta_padding.clone()),
+                    delta_padding: delta_mpt_padding(
+                        &snapshot_root,
+                        &intermediate_root,
+                    ),
+                    delta_root: MERKLE_NULL_NODE,
+                },
+                TrieVersion::new(),
+            ))
+        } else {
+            Ok((
+                EpochRecord {
+                    parent: Some(p),
+                    height: pr.height + 1,
+                    delta_height: pr.delta_height + 1,
+                    delta_root: MERKLE_NULL_NODE,
+                    ..(*pr).clone()
+                },
+                pv,
+            ))
+        }
+    }
+
+    fn apply(
+        version: &mut TrieVersion, record: &EpochRecord, changeset: &Changeset,
+    ) {
+        for (k, v) in changeset {
+            // An empty value is a tombstone, as `None` is.
+            version.insert(
+                &delta_key(k, &record.delta_padding),
+                v.clone().unwrap_or_default(),
+            );
+        }
+    }
+
+    fn commit_inner(
+        self: &Arc<Self>, parent: StorageVersion, changeset: Changeset,
+        meta: CommitMeta,
+    ) -> Result<StateRoot> {
+        let _serial = self.commit_lock.lock();
+        let epoch = meta.epoch_id;
+        let (mut record, mut version) = self.child_layout(parent)?;
+        Self::apply(&mut version, &record, &changeset);
+        record.delta_root = version.merkle_root();
+
+        if let Some(existing) = self.record(&epoch) {
+            if existing.state_root() != record.state_root()
+                || existing.parent != record.parent
+            {
+                return Err(err(format!(
+                    "epoch {:?} committed again with a different state",
+                    epoch
+                )));
+            }
+            if self.tables.read().versions.contains_key(&epoch) {
+                return Ok(record.state_root());
+            }
+        }
+
+        let flat_changes = changeset
+            .iter()
+            .map(|(k, v)| {
+                let v = v.clone().filter(|v| !v.is_empty());
+                (Box::from(k.as_slice()), v)
+            })
+            .collect();
+        match self
+            .flat
+            .commit(record.parent.map(|p| p.0), epoch.0, flat_changes)
+            .map_err(|e| err(e.to_string()))?
+        {
+            CommitOutcome::Added | CommitOutcome::AlreadyPresent => {}
+            CommitOutcome::ParentMissing => {
+                return Err(err(format!(
+                    "commit: the flat store cannot take epoch {:?} on {:?}",
+                    epoch, parent
+                )))
+            }
+        }
+        self.meta.put(&epoch, &record, &changeset).map_err(err)?;
+        let root = record.state_root();
+        let trigger = record.intermediate_padding.is_some()
+            && record.delta_height >= self.n() / 3;
+        let (snapshot_id, intermediate_id) =
+            (record.snapshot_id, record.intermediate_id);
+        {
+            let mut tables = self.tables.write();
+            tables.records.insert(epoch, Arc::new(record));
+            tables.versions.insert(epoch, version);
+        }
+        if trigger && !self.snapshot_made(&intermediate_id) {
+            self.start_making(intermediate_id, snapshot_id);
+        }
+        debug!("state engine: committed {:?}, {:?}", epoch, root);
+        Ok(root)
+    }
+
+    /// Move the flat store's confirmed part up, on a thread of its own.
+    fn confirm_flat(&self, view: &dyn StateConfirmedView) {
+        let confirmed = view.confirmed_height();
+        let last = self.flat_confirmed.load(Ordering::Acquire);
+        if confirmed < last + self.config.flat_confirm_interval {
+            return;
+        }
+        if self.flat_confirming.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pivot = match view.pivot_hash_at_height(confirmed) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("state engine: no pivot at {}: {}", confirmed, e);
+                self.flat_confirming.store(false, Ordering::Release);
+                return;
+            }
+        };
+        self.flat_confirmed.store(confirmed, Ordering::Release);
+        let flat = self.flat.clone();
+        let running = self.flat_confirming.clone();
+        std::thread::Builder::new()
+            .name("flat store confirmation".into())
+            .spawn(move || {
+                match flat.confirm(confirmed, &pivot.0) {
+                    Ok(t) => info!(
+                        "state engine: flat store confirmed to {}: {:?}",
+                        confirmed, t
+                    ),
+                    Err(e) => warn!(
+                        "state engine: flat store confirmation to {} failed: {}",
+                        confirmed, e
+                    ),
+                }
+                running.store(false, Ordering::Release);
+            })
+            .expect("spawn the flat store confirmation thread");
+    }
+
+    /// Wait until no confirmation of the flat store is running.
+    pub fn wait_for_flat_confirmation(&self) {
+        while self.flat_confirming.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Forget everything below `bound` that no epoch at `bound` or above
+    /// needs.
+    fn collect(&self, bound: u64) -> std::result::Result<(), String> {
+        let _serial = self.commit_lock.lock();
+        let n = self.n() as u64;
+        let mut tables = self.tables.write();
+        let openable: Vec<Arc<EpochRecord>> = tables
+            .records
+            .values()
+            .filter(|r| r.height >= bound)
+            .cloned()
+            .collect();
+        let mut versions: HashSet<EpochId> = tables
+            .records
+            .iter()
+            .filter(|(_, r)| r.height >= bound)
+            .map(|(e, _)| *e)
+            .collect();
+        let mut periods = HashSet::new();
+        let mut snapshots = HashSet::new();
+        let mut floor = bound;
+        for r in &openable {
+            versions.insert(r.intermediate_id);
+            periods.insert(r.intermediate_id);
+            if let Some(ir) = tables.records.get(&r.intermediate_id) {
+                periods.insert(ir.intermediate_id);
+            }
+            snapshots.insert(r.snapshot_id);
+            snapshots.insert(r.intermediate_id);
+            floor = floor.min(
+                if r.snapshot_id == NULL_EPOCH {
+                    0
+                } else {
+                    (r.height - r.delta_height as u64).saturating_sub(n)
+                },
+            );
+        }
+        // Keep the records and the log of every period a kept delta trie
+        // is in, so that a restart can replay it.
+        let dropped: Vec<EpochId> = tables
+            .records
+            .iter()
+            .filter(|(e, r)| {
+                r.height < bound
+                    && !versions.contains(e)
+                    && !periods.contains(&r.intermediate_id)
+            })
+            .map(|(e, _)| *e)
+            .collect();
+        tables.versions.retain(|e, _| versions.contains(e));
+        for e in &dropped {
+            tables.records.remove(e);
+        }
+        drop(tables);
+        self.meta.remove(&dropped)?;
+
+        let making: HashSet<EpochId> =
+            self.making.lock().keys().copied().collect();
+        for id in self.snapshots.version_ids() {
+            if !snapshots.contains(&id) && !making.contains(&id) {
+                self.snapshots.drop_version(&id)?;
+            }
+        }
+        if !self.config.archive {
+            self.flat.raise_floor(floor).map_err(|e| e.to_string())?;
+        }
+        debug!(
+            "state engine: collected below {}: {} records dropped, flat \
+             floor {}",
+            bound,
+            dropped.len(),
+            floor
+        );
+        Ok(())
+    }
+}
+
+impl StorageEngine for StateEngine {
+    fn open_state(
+        self: Arc<Self>, version: StorageVersion, _opts: OpenOptions,
+    ) -> Result<Option<Box<dyn StorageView>>> {
+        let StorageVersion::Epoch(epoch) = version else {
+            return Ok(Some(Box::new(EmptyView)));
+        };
+        Ok(self.openable(&epoch)?.map(|(record, delta, intermediate)| {
+            Box::new(EpochView {
+                engine: self.clone(),
+                epoch,
+                record,
+                delta,
+                intermediate,
+            }) as Box<dyn StorageView>
+        }))
+    }
+
+    fn commit(
+        self: Arc<Self>, parent: StorageVersion, changeset: Changeset,
+        meta: CommitMeta,
+    ) -> Result<StateRoot> {
+        self.commit_inner(parent, changeset, meta)
+    }
+
+    fn preview_genesis_root(
+        self: Arc<Self>, changeset: &Changeset,
+    ) -> Result<StateRoot> {
+        let (mut record, mut version) =
+            self.child_layout(StorageVersion::Empty)?;
+        Self::apply(&mut version, &record, changeset);
+        record.delta_root = version.merkle_root();
+        Ok(record.state_root())
+    }
+
+    fn usable_as_base(&self, base: &EpochId) -> Result<bool> {
+        Ok(self.openable(base)?.is_some())
+    }
+
+    /// Every commit is durable once `commit` returns, so the replay can
+    /// start where consensus proposes.
+    fn plan_recovery(&self, view: &dyn ConsensusRecoveryView) -> RecoveryPlan {
+        RecoveryPlan {
+            recompute_start_height: view.proposed_recompute_start_height(),
+        }
+    }
+
+    fn notify_state_confirmed(&self, view: &dyn StateConfirmedView) -> u64 {
+        self.confirm_flat(view);
+        let gap = self.config.additional_maintained_snapshot_count as u64
+            * self.n() as u64;
+        let bound = view.confirmed_height().saturating_sub(gap);
+        let current = self.bound.load(Ordering::Acquire);
+        if bound <= current {
+            return current;
+        }
+        match self.collect(bound) {
+            Ok(()) => {
+                self.bound.store(bound, Ordering::Release);
+                bound
+            }
+            Err(e) => {
+                warn!(
+                    "state engine: collecting below {} failed: {}; retried \
+                     at the next confirmation",
+                    bound, e
+                );
+                current
+            }
+        }
+    }
+}

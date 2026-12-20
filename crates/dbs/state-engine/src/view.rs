@@ -1,0 +1,106 @@
+// Copyright 2019 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+//! Read handles on one version of the state.
+
+use crate::{engine::StateEngine, record::EpochRecord};
+use cfx_state_trie::{
+    delta_key::{storage_key_from_delta_mpt_key, to_delta_mpt_key_bytes},
+    TrieVersion,
+};
+use cfx_storage::{Error, MptKeyValue, Result, StorageView};
+use primitives::{EpochId, StorageKey, StorageKeyWithSpace, NULL_EPOCH};
+use std::{collections::HashSet, sync::Arc};
+
+/// The empty base: nothing in it.
+pub struct EmptyView;
+
+impl StorageView for EmptyView {
+    fn get(&self, _key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        Ok(None)
+    }
+
+    fn iter_prefix(
+        &self, _prefix: StorageKeyWithSpace,
+    ) -> Result<Box<dyn Iterator<Item = MptKeyValue>>> {
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// The state of one committed epoch.
+pub struct EpochView {
+    pub(crate) engine: Arc<StateEngine>,
+    pub(crate) epoch: EpochId,
+    pub(crate) record: Arc<EpochRecord>,
+    pub(crate) delta: TrieVersion,
+    pub(crate) intermediate: Option<TrieVersion>,
+}
+
+fn flat_err(e: storage2_flat::Error) -> Error { Error::Msg(e.to_string()) }
+
+impl StorageView for EpochView {
+    /// The flat store holds the state each epoch reads, the three layers
+    /// merged: every write reaches both through the changeset.
+    fn get(&self, key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        self.engine
+            .flat
+            .get(&self.epoch.0, &key.to_key_bytes())
+            .map_err(flat_err)
+    }
+
+    /// The old engine's three-step lookup, kept as it is because what it
+    /// answers decides roots (`delete_all` deletes what it lists): the
+    /// delta trie and the intermediate trie are each searched with the
+    /// prefix padded their own way, then the snapshot with the plain
+    /// prefix; a key found in an upper layer, tombstone or not, hides the
+    /// same key below. A prefix that stops inside the part of a key the
+    /// padding is computed from pads wrongly and finds nothing in the two
+    /// tries, so the snapshot's values come through unmasked; that is the
+    /// behaviour to keep.
+    fn iter_prefix(
+        &self, prefix: StorageKeyWithSpace,
+    ) -> Result<Box<dyn Iterator<Item = MptKeyValue>>> {
+        let address_prefix = match prefix.key {
+            StorageKey::AddressPrefixKey(p) => Some(p),
+            _ => None,
+        };
+        let mut result = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let r = &self.record;
+        let mut layers = vec![(&self.delta, &r.delta_padding)];
+        if let (Some(t), Some(p)) =
+            (&self.intermediate, &r.intermediate_padding)
+        {
+            layers.push((t, p));
+        }
+        for (trie, padding) in layers {
+            let padded = to_delta_mpt_key_bytes(&prefix, padding);
+            for (k, v) in trie.iter_prefix(&padded) {
+                let k = storage_key_from_delta_mpt_key(&k).to_key_bytes();
+                if let Some(p) = address_prefix {
+                    if !k.starts_with(p) {
+                        continue;
+                    }
+                }
+                if seen.insert(k.clone()) && !v.is_empty() {
+                    result.push((k, v));
+                }
+            }
+        }
+        if r.snapshot_id != NULL_EPOCH {
+            let plain = prefix.to_key_bytes();
+            for (k, v) in self
+                .engine
+                .flat
+                .iter_prefix(&r.snapshot_id.0, &plain)
+                .map_err(flat_err)?
+            {
+                if !seen.contains(&k) {
+                    result.push((k, v));
+                }
+            }
+        }
+        Ok(Box::new(result.into_iter()))
+    }
+}

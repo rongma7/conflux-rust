@@ -32,6 +32,7 @@ members = [
     "crates/dbs/statedb",
     "crates/dbs/storage",
     "crates/dbs/state-trie",
+    "crates/dbs/state-engine",
     "crates/dbs/storage2-flat",
     "crates/execution/vm-interpreter",
     "crates/execution/vm-types",
@@ -160,6 +161,7 @@ cfx-db-errors = { path = "./crates/dbs/db-errors" }
 cfx-statedb = { path = "./crates/dbs/statedb" }
 cfx-storage = { path = "./crates/dbs/storage" }
 cfx-state-trie = { path = "./crates/dbs/state-trie" }
+cfx-state-engine = { path = "./crates/dbs/state-engine" }
 storage2-flat = { path = "./crates/dbs/storage2-flat" }
 kvdb-rocksdb = { path = "./crates/dbs/kvdb-rocksdb" }
 cfx-addr = { path = "./crates/cfx_addr" }

@@ -1,0 +1,23 @@
+[package]
+description = "Conflux state storage engine: values in the cfx-storage2 flat store, the three state tries for the roots"
+homepage = "https://www.confluxnetwork.org"
+license = "GPL-3.0"
+name = "cfx-state-engine"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+cfx-state-trie = { workspace = true }
+cfx-storage = { workspace = true }
+cfx-types = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+primitives = { workspace = true }
+rocksdb = { workspace = true }
+storage2-flat = { workspace = true }
+
+[dev-dependencies]
+primitives = { workspace = true, features = ["test_no_account_length_check"] }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+tempfile = { workspace = true }
