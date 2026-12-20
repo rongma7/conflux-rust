@@ -31,6 +31,8 @@ mod meta;
 pub mod record;
 mod view;
 
+#[cfg(test)]
+mod tests;
 
 pub use engine::{EngineConfig, StateEngine};
 pub use leaves::{pack_nibbles, upper_bound, FlatLeaves};
