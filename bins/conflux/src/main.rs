@@ -235,6 +235,7 @@ fn setup_logger(conf: &Configuration) -> Result<(), String> {
                 "cfxcore",
                 "cfx_statedb",
                 "cfx_storage",
+                "cfx_state_engine",
                 "conflux",
                 "db",
                 "keymgr",
