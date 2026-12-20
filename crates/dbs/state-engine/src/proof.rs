@@ -54,7 +54,9 @@ fn compressed_path(node: &ProofNode, key: &[u8]) -> CompressedPathRaw {
 }
 
 /// `key` is the key the proof was walked for, as nibbles.
-fn to_trie_proof(nodes: Vec<ProofNode>, key: &[u8]) -> Result<TrieProof> {
+pub(crate) fn to_trie_proof(
+    nodes: Vec<ProofNode>, key: &[u8],
+) -> Result<TrieProof> {
     let nodes = nodes
         .iter()
         .map(|n| {

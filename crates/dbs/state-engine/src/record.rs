@@ -31,6 +31,12 @@ pub struct EpochRecord {
     pub intermediate_padding: Option<DeltaMptKeyPadding>,
     pub delta_padding: DeltaMptKeyPadding,
     pub delta_root: MerkleHash,
+    /// Set on the epoch a snapshot sync restored: the root of the snapshot
+    /// before it. The node has the synced state whole but neither that
+    /// snapshot nor the epoch's delta trie, so the period after it reads
+    /// the synced state as its snapshot layer under this root, with an
+    /// intermediate layer that has a root and no content.
+    pub synced_parent_root: Option<MerkleHash>,
 }
 
 impl EpochRecord {
@@ -45,7 +51,8 @@ impl EpochRecord {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + 32 * 9 + 12);
         let flags = self.parent.is_some() as u8
-            | (self.intermediate_padding.is_some() as u8) << 1;
+            | (self.intermediate_padding.is_some() as u8) << 1
+            | (self.synced_parent_root.is_some() as u8) << 2;
         out.push(flags);
         if let Some(p) = &self.parent {
             out.extend_from_slice(p.as_bytes());
@@ -65,6 +72,9 @@ impl EpochRecord {
         }
         out.extend_from_slice(&self.delta_padding[..]);
         out.extend_from_slice(self.delta_root.as_bytes());
+        if let Some(r) = &self.synced_parent_root {
+            out.extend_from_slice(r.as_bytes());
+        }
         out
     }
 
@@ -89,6 +99,11 @@ impl EpochRecord {
         };
         let delta_padding = r.padding()?;
         let delta_root = r.hash()?;
+        let synced_parent_root = if flags & 4 != 0 {
+            Some(r.hash()?)
+        } else {
+            None
+        };
         if !r.0.is_empty() {
             return Err("trailing bytes in an epoch record".into());
         }
@@ -103,6 +118,7 @@ impl EpochRecord {
             intermediate_padding,
             delta_padding,
             delta_root,
+            synced_parent_root,
         })
     }
 }

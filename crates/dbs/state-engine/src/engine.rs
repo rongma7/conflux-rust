@@ -78,14 +78,14 @@ pub struct StateEngine {
     config: EngineConfig,
     pub(crate) flat: Arc<FlatStore>,
     pub(crate) snapshots: SnapshotStore,
-    meta: MetaDb,
+    pub(crate) meta: MetaDb,
     pub(crate) tables: RwLock<Tables>,
     /// Commits are serialized; so are collections against them.
-    commit_lock: Mutex<()>,
+    pub(crate) commit_lock: Mutex<()>,
     /// Snapshot versions being made, by the epoch they are the state of.
     making: Mutex<HashMap<EpochId, Arc<Making>>>,
     /// The confirmed height the flat store was last moved to.
-    flat_confirmed: AtomicU64,
+    pub(crate) flat_confirmed: AtomicU64,
     flat_confirming: Arc<AtomicBool>,
     /// The openable lower bound published by the last collection.
     bound: AtomicU64,
@@ -158,7 +158,7 @@ impl StateEngine {
         Ok(Arc::new(engine))
     }
 
-    fn n(&self) -> u32 { self.config.snapshot_epoch_count }
+    pub(crate) fn n(&self) -> u32 { self.config.snapshot_epoch_count }
 
     /// Rebuild the delta trie versions from the log, period by period.
     fn load(&self) -> Result<()> {
@@ -178,6 +178,12 @@ impl StateEngine {
                 }
                 Some(p) => tables.versions.get(p).cloned(),
             };
+            if record.synced_parent_root.is_some() {
+                // A synced epoch has no delta trie of its own here.
+                tables.versions.insert(epoch, TrieVersion::new());
+                tables.records.insert(epoch, Arc::new(record));
+                continue;
+            }
             let changeset = self.meta.changeset(&epoch).map_err(err)?;
             if let (Some(mut version), Some(changeset)) = (base, changeset) {
                 for (k, v) in &changeset {
@@ -387,6 +393,7 @@ impl StateEngine {
                     intermediate_padding: None,
                     delta_padding: GENESIS_DELTA_MPT_KEY_PADDING.clone(),
                     delta_root: MERKLE_NULL_NODE,
+                    synced_parent_root: None,
                 },
                 TrieVersion::new(),
             ));
@@ -403,6 +410,41 @@ impl StateEngine {
                 }
             }
         };
+        if let Some(snapshot_root) = pr.synced_parent_root {
+            // The child of the epoch a snapshot sync restored. The old
+            // engine has neither the snapshot below the synced epoch nor
+            // its delta trie: the synced state, which is both merged, is
+            // read as the snapshot layer, under the root of the snapshot
+            // below; the intermediate layer has the synced epoch's delta
+            // root and nothing to read, and no padding, which also keeps
+            // the synced snapshot from being made again.
+            if pr.delta_height != self.n() {
+                return Err(err(format!(
+                    "the synced epoch {:?} is not a snapshot boundary",
+                    p
+                )));
+            }
+            let intermediate_root = pr.delta_root;
+            return Ok((
+                EpochRecord {
+                    parent: Some(p),
+                    height: pr.height + 1,
+                    delta_height: 1,
+                    snapshot_id: p,
+                    snapshot_root,
+                    intermediate_id: p,
+                    intermediate_root,
+                    intermediate_padding: None,
+                    delta_padding: delta_mpt_padding(
+                        &snapshot_root,
+                        &intermediate_root,
+                    ),
+                    delta_root: MERKLE_NULL_NODE,
+                    synced_parent_root: None,
+                },
+                TrieVersion::new(),
+            ));
+        }
         if pr.delta_height == self.n() {
             // The child of a boundary epoch starts a period: the snapshot
             // moves up to the parent's intermediate epoch, the parent's
@@ -427,6 +469,7 @@ impl StateEngine {
                         &intermediate_root,
                     ),
                     delta_root: MERKLE_NULL_NODE,
+                    synced_parent_root: None,
                 },
                 TrieVersion::new(),
             ))
@@ -437,6 +480,7 @@ impl StateEngine {
                     height: pr.height + 1,
                     delta_height: pr.delta_height + 1,
                     delta_root: MERKLE_NULL_NODE,
+                    synced_parent_root: None,
                     ..(*pr).clone()
                 },
                 pv,

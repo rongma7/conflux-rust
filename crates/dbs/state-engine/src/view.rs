@@ -37,6 +37,45 @@ pub struct EpochView {
     pub(crate) intermediate: Option<TrieVersion>,
 }
 
+impl EpochView {
+    /// The first two steps of the old lookup: the entries under `prefix`
+    /// in the delta trie, then in the intermediate trie, a key in the
+    /// first hiding the same key in the second. Answers the entries that
+    /// are not tombstones, and every key seen, to hide in the snapshot.
+    pub(crate) fn upper_layers(
+        &self, prefix: &StorageKeyWithSpace,
+    ) -> (Vec<MptKeyValue>, HashSet<Vec<u8>>) {
+        let address_prefix = match prefix.key {
+            StorageKey::AddressPrefixKey(p) => Some(p),
+            _ => None,
+        };
+        let mut result = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let r = &self.record;
+        let mut layers = vec![(&self.delta, &r.delta_padding)];
+        if let (Some(t), Some(p)) =
+            (&self.intermediate, &r.intermediate_padding)
+        {
+            layers.push((t, p));
+        }
+        for (trie, padding) in layers {
+            let padded = to_delta_mpt_key_bytes(prefix, padding);
+            for (k, v) in trie.iter_prefix(&padded) {
+                let k = storage_key_from_delta_mpt_key(&k).to_key_bytes();
+                if let Some(p) = address_prefix {
+                    if !k.starts_with(p) {
+                        continue;
+                    }
+                }
+                if seen.insert(k.clone()) && !v.is_empty() {
+                    result.push((k, v));
+                }
+            }
+        }
+        (result, seen)
+    }
+}
+
 pub(crate) fn flat_err(e: storage2_flat::Error) -> Error {
     Error::Msg(e.to_string())
 }
@@ -63,33 +102,8 @@ impl StorageView for EpochView {
     fn iter_prefix(
         &self, prefix: StorageKeyWithSpace,
     ) -> Result<Box<dyn Iterator<Item = MptKeyValue>>> {
-        let address_prefix = match prefix.key {
-            StorageKey::AddressPrefixKey(p) => Some(p),
-            _ => None,
-        };
-        let mut result = Vec::new();
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let (mut result, seen) = self.upper_layers(&prefix);
         let r = &self.record;
-        let mut layers = vec![(&self.delta, &r.delta_padding)];
-        if let (Some(t), Some(p)) =
-            (&self.intermediate, &r.intermediate_padding)
-        {
-            layers.push((t, p));
-        }
-        for (trie, padding) in layers {
-            let padded = to_delta_mpt_key_bytes(&prefix, padding);
-            for (k, v) in trie.iter_prefix(&padded) {
-                let k = storage_key_from_delta_mpt_key(&k).to_key_bytes();
-                if let Some(p) = address_prefix {
-                    if !k.starts_with(p) {
-                        continue;
-                    }
-                }
-                if seen.insert(k.clone()) && !v.is_empty() {
-                    result.push((k, v));
-                }
-            }
-        }
         if r.snapshot_id != NULL_EPOCH {
             let plain = prefix.to_key_bytes();
             for (k, v) in self

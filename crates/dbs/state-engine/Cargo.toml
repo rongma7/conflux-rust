@@ -11,6 +11,7 @@ cfx-state-trie = { workspace = true }
 cfx-storage = { workspace = true }
 cfx-types = { workspace = true }
 log = { workspace = true }
+malloc_size_of = { workspace = true }
 parking_lot = { workspace = true }
 primitives = { workspace = true }
 rocksdb = { workspace = true }

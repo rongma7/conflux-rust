@@ -28,6 +28,7 @@
 mod engine;
 mod leaves;
 mod meta;
+mod node;
 mod proof;
 pub mod record;
 mod view;

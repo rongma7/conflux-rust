@@ -14,12 +14,12 @@
 
 use crate::{EngineConfig, StateEngine};
 use cfx_storage::{
-    Changeset, CommitMeta, OpenOptions, StateConfirmedView,
-    StorageConfiguration, StorageEngine, StorageManager, StorageVersion,
-    StorageView,
+    Changeset, CommitMeta, NodeStorage, OpenOptions, SnapshotInfo,
+    SnapshotKeptToProvideSyncStatus, StateConfirmedView, StorageConfiguration,
+    StorageEngine, StorageManager, StorageVersion, StorageView, TrieProof,
 };
 use cfx_types::{Address, Space, H256};
-use primitives::{EpochId, StorageKey, StorageKeyWithSpace};
+use primitives::{EpochId, StateRoot, StorageKey, StorageKeyWithSpace};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
 use std::sync::Arc;
@@ -579,5 +579,248 @@ fn matches_the_old_engine_long() {
     for seed in 10u8..18 {
         let cov = run_chain(seed, 600);
         println!("seed {}: {:?}", seed, cov);
+    }
+}
+
+fn random_changeset(rng: &mut ChaChaRng, pool: &Pool) -> Changeset {
+    let mut changeset = Changeset::new();
+    for _ in 0..rng.random_range(0..25) {
+        let desc = &pool.keys[rng.random_range(0..pool.keys.len())];
+        let value: Option<Box<[u8]>> = match rng.random_range(0..12) {
+            0..=2 => None,
+            3 => Some(Box::new([])),
+            _ => {
+                let len = rng.random_range(1..80);
+                Some((0..len).map(|_| rng.random::<u8>()).collect())
+            }
+        };
+        changeset.insert(desc.plain_key(), value);
+    }
+    changeset
+}
+
+/// A whole manifest, slice by slice, as a receiver asks for it.
+fn manifest(
+    provider: &dyn NodeStorage, snapshot: &EpochId, chunk_size: u64,
+) -> (H256, Vec<Vec<u8>>, Vec<TrieProof>) {
+    let (mut boundaries, mut proofs) = (vec![], vec![]);
+    let mut root = None;
+    let mut start: Option<Vec<u8>> = None;
+    loop {
+        let slice = provider
+            .slice_snapshot_for_manifest(
+                snapshot,
+                start.as_deref(),
+                chunk_size,
+                3,
+            )
+            .unwrap()
+            .expect("the provider serves the snapshot");
+        assert!(root.map_or(true, |r| r == slice.merkle_root));
+        root = Some(slice.merkle_root);
+        start = slice.chunk_boundaries.last().cloned().or(start);
+        boundaries.extend(slice.chunk_boundaries);
+        proofs.extend(slice.chunk_boundary_proofs);
+        if !slice.has_next {
+            break;
+        }
+    }
+    (root.unwrap(), boundaries, proofs)
+}
+
+/// Restore `snapshot` on `receiver` from `provider`, the chunks coming in
+/// out of order. (The sync drops a chunk that comes twice before the
+/// engine sees it; the old engine's restore does not take one.)
+fn sync_from(
+    receiver: Arc<dyn NodeStorage>, provider: &dyn NodeStorage,
+    info: &SnapshotInfo, parent: &SnapshotInfo, synced_root: StateRoot,
+    rng: &mut ChaChaRng,
+) {
+    let id = *info.get_snapshot_epoch_id();
+    let (root, boundaries, proofs) = manifest(provider, &id, 400);
+    assert_eq!(root, info.merkle_root);
+    assert!(boundaries.len() > 3, "too few chunks: {}", boundaries.len());
+    let mut restore = receiver
+        .begin_snapshot_restore(info, boundaries.clone(), proofs)
+        .unwrap();
+    let mut ranges: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![];
+    let mut lower = vec![];
+    for b in &boundaries {
+        ranges.push((lower, Some(b.clone())));
+        lower = b.clone();
+    }
+    ranges.push((lower, None));
+    for i in (1..ranges.len()).rev() {
+        ranges.swap(i, rng.random_range(0..=i));
+    }
+    let mut done = std::collections::HashSet::new();
+    for (lower, upper) in &ranges {
+        let chunk = provider
+            .load_snapshot_kv_range(&id, lower, upper.as_deref(), 1 << 20)
+            .unwrap()
+            .unwrap();
+        assert!(!chunk.exceeded_max_rlp_size);
+        let values: Vec<Vec<u8>> =
+            chunk.values.iter().map(|v| v.to_vec()).collect();
+        let first_copy = done.insert((lower.clone(), upper.clone()));
+        // A wrong value anywhere in a chunk is refused.
+        if first_copy && !values.is_empty() {
+            let mut bad = values.clone();
+            let i = rng.random_range(0..bad.len());
+            bad[i].push(1);
+            assert!(
+                !restore.restore_chunk(upper, &chunk.keys, bad).unwrap(),
+                "a wrong value at {} of {} keys got through",
+                i,
+                values.len()
+            );
+        }
+        assert!(
+            restore.restore_chunk(upper, &chunk.keys, values).unwrap(),
+            "chunk {:?}..{:?} of {} keys refused",
+            lower,
+            upper,
+            chunk.keys.len(),
+        );
+    }
+    let finished = receiver.finish_snapshot_restore(
+        restore,
+        info.clone(),
+        Some(parent.clone()),
+        synced_root,
+    );
+    finished.unwrap();
+}
+
+/// Both sides of a snapshot sync, each engine serving the other: the old
+/// engine restores a snapshot the new one serves and the other way round.
+/// Afterwards both run on from the synced epoch and must answer the roots
+/// of the node that never synced, and read as each other does.
+#[test]
+fn snapshot_sync_between_engines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old_engine = |name: &str| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf =
+            StorageConfiguration::new_default(dir.to_str().unwrap(), N, 20000);
+        Arc::new(StorageManager::new(conf).unwrap())
+    };
+    let mut rng = ChaChaRng::from_seed([9; 32]);
+    let pool = key_pool(&mut rng, 12);
+    let a = open_new(&tmp.path().join("a"));
+    let o = old_engine("o");
+
+    // The providers run a chain of six periods.
+    let n = N as usize;
+    let mut chain: Vec<(EpochId, Changeset, StateRoot)> = vec![];
+    for h in 0..=6 * n {
+        let id = H256::from_low_u64_be(h as u64 + 1);
+        let changeset = random_changeset(&mut rng, &pool);
+        let parent = match h {
+            0 => StorageVersion::Empty,
+            _ => StorageVersion::Epoch(chain[h - 1].0),
+        };
+        let meta = CommitMeta {
+            epoch_id: id,
+            height: h as u64,
+        };
+        let root = a.clone().commit(parent, changeset.clone(), meta).unwrap();
+        let expect = o.clone().commit(parent, changeset.clone(), meta).unwrap();
+        assert_eq!(root, expect, "height {}", h);
+        chain.push((id, changeset, root));
+    }
+    a.wait_for_snapshots();
+
+    let s = 3 * n;
+    let sid = chain[s].0;
+    let (ap, op): (&dyn NodeStorage, &dyn NodeStorage) = (&*a, &*o);
+    assert_eq!(ap.snapshot_height(&sid), Some(s as u64));
+    assert_eq!(op.snapshot_height(&sid), Some(s as u64));
+    let whole = |p: &dyn NodeStorage| {
+        let c = p.load_snapshot_kv_range(&sid, &[], None, u64::MAX).unwrap();
+        let c = c.unwrap();
+        (c.keys, c.values)
+    };
+    assert_eq!(whole(ap), whole(op), "the snapshots' entries differ");
+    let (a_root, a_bounds, _) = manifest(ap, &sid, 400);
+    let (o_root, o_bounds, _) = manifest(op, &sid, 400);
+    assert_eq!(a_root, o_root);
+    println!(
+        "manifest boundaries: new {}, old {}, same: {}",
+        a_bounds.len(),
+        o_bounds.len(),
+        a_bounds == o_bounds
+    );
+
+    let ids = |r: std::ops::RangeInclusive<usize>| {
+        r.map(|h| chain[h].0).collect::<Vec<_>>()
+    };
+    let info = SnapshotInfo {
+        snapshot_info_kept_to_provide_sync: Default::default(),
+        serve_one_step_sync: false,
+        merkle_root: a_root,
+        height: s as u64,
+        parent_snapshot_epoch_id: chain[s - n].0,
+        parent_snapshot_height: (s - n) as u64,
+        pivot_chain_parts: ids(s - n + 1..=s),
+    };
+    // The root of the snapshot below: what the epochs after the synced one
+    // name as their snapshot root.
+    let parent = SnapshotInfo {
+        snapshot_info_kept_to_provide_sync:
+            SnapshotKeptToProvideSyncStatus::InfoOnly,
+        serve_one_step_sync: false,
+        merkle_root: chain[s + 1].2.snapshot_root,
+        height: (s - n) as u64,
+        parent_snapshot_epoch_id: chain[s - 2 * n].0,
+        parent_snapshot_height: (s - 2 * n) as u64,
+        pivot_chain_parts: ids(s - 2 * n + 1..=s - n),
+    };
+    let synced_root = chain[s].2.clone();
+
+    // The receivers have committed genesis, as a node has.
+    let b = open_new(&tmp.path().join("b"));
+    let o2 = old_engine("o2");
+    for e in [b.clone() as Arc<dyn StorageEngine>, o2.clone()] {
+        let meta = CommitMeta {
+            epoch_id: chain[0].0,
+            height: 0,
+        };
+        e.commit(StorageVersion::Empty, chain[0].1.clone(), meta)
+            .unwrap();
+    }
+
+    sync_from(b.clone(), op, &info, &parent, synced_root.clone(), &mut rng);
+    sync_from(o2.clone(), ap, &info, &parent, synced_root, &mut rng);
+
+    assert!(compare_views(&b, &o2, sid, &mut rng, &pool, "synced"));
+    for h in s + 1..=6 * n {
+        let (id, changeset, root) = &chain[h];
+        let parent = StorageVersion::Epoch(chain[h - 1].0);
+        let meta = CommitMeta {
+            epoch_id: *id,
+            height: h as u64,
+        };
+        let got = b.clone().commit(parent, changeset.clone(), meta).unwrap();
+        assert_eq!(&got, root, "new receiver, height {}", h);
+        let got = o2.clone().commit(parent, changeset.clone(), meta).unwrap();
+        assert_eq!(&got, root, "old receiver, height {}", h);
+        assert!(compare_views(&b, &o2, *id, &mut rng, &pool, "after sync"));
+        let address = cfx_types::AddressWithSpace {
+            address: pool.accounts[0].0,
+            space: pool.accounts[0].1,
+        };
+        if h <= s + n {
+            // Both refuse proofs while the synced state stands in for the
+            // tries below it.
+            let nv = b.clone().open_provable(id).unwrap().unwrap();
+            let ov = o2.clone().open_provable(id).unwrap().unwrap();
+            assert!(nv.get_storage_root(&address).is_err());
+            assert!(ov.get_storage_root(&address).is_err());
+        } else {
+            let mut cov = ProofCoverage::default();
+            compare_proofs(&b, &o2, *id, &pool, "after sync", &mut cov);
+        }
     }
 }
