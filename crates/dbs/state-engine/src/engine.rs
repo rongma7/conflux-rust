@@ -6,7 +6,7 @@ use crate::{
     leaves::FlatLeaves,
     meta::MetaDb,
     record::EpochRecord,
-    view::{EmptyView, EpochView},
+    view::{EmptyView, EpochView, FullStateView},
 };
 use cfx_state_trie::{
     delta_key::{
@@ -53,6 +53,12 @@ pub struct EngineConfig {
     /// Never raise the history floor of the flat store: the state of every
     /// confirmed epoch stays readable through it.
     pub archive: bool,
+    /// With `archive`: the height from which every confirmed epoch's whole
+    /// state is served, by plain reads of the flat store, once its layers
+    /// are collected (the old engine's single MPT); the space it is served
+    /// for, if only one.
+    pub full_state_start_height: Option<u64>,
+    pub full_state_space: Option<cfx_types::Space>,
     /// Move the flat store's confirmed part up once the confirmed height is
     /// this far above where it was last moved.
     pub flat_confirm_interval: u64,
@@ -66,6 +72,8 @@ impl EngineConfig {
             additional_maintained_snapshot_count: 1,
             snapshot_cache_bytes: 1 << 30,
             archive: false,
+            full_state_start_height: None,
+            full_state_space: None,
             flat_confirm_interval: 1000,
         }
     }
@@ -237,10 +245,14 @@ impl StateEngine {
             };
             (record, delta, intermediate)
         };
-        if !self
-            .flat
-            .is_readable(&epoch.0)
-            .map_err(|e| err(e.to_string()))?
+        // Before the first snapshot the tries hold the whole state, so an
+        // epoch there stays open after the flat store dropped it: the
+        // genesis, which every start opens, is one.
+        if found.0.snapshot_id != NULL_EPOCH
+            && !self
+                .flat
+                .is_readable(&epoch.0)
+                .map_err(|e| err(e.to_string()))?
         {
             return Ok(None);
         }
@@ -537,6 +549,9 @@ impl StateEngine {
             .map_err(|e| err(e.to_string()))?
         {
             CommitOutcome::Added | CommitOutcome::AlreadyPresent => {}
+            // Every start commits the genesis again; once the flat store
+            // has moved past it, its state is served from its delta trie.
+            CommitOutcome::ParentMissing if record.parent.is_none() => {}
             CommitOutcome::ParentMissing => {
                 return Err(err(format!(
                     "commit: the flat store cannot take epoch {:?} on {:?}",
@@ -691,15 +706,62 @@ impl StateEngine {
     pub fn view(
         self: &Arc<Self>, epoch: &EpochId,
     ) -> Result<Option<EpochView>> {
-        Ok(self.openable(epoch)?.map(|(record, delta, intermediate)| {
-            EpochView {
+        let Some((record, delta, intermediate)) = self.openable(epoch)? else {
+            return Ok(None);
+        };
+        let tries_only = record.snapshot_id == NULL_EPOCH
+            && !self
+                .flat
+                .is_readable(&epoch.0)
+                .map_err(|e| err(e.to_string()))?;
+        Ok(Some(EpochView {
+            engine: self.clone(),
+            epoch: *epoch,
+            record,
+            delta,
+            intermediate,
+            tries_only,
+        }))
+    }
+}
+
+impl StateEngine {
+    /// The whole state of a confirmed epoch whose layers are collected, on
+    /// an archive node that serves full states from its height.
+    pub(crate) fn full_state_view(
+        self: &Arc<Self>, epoch: &EpochId,
+    ) -> Result<Option<FullStateView>> {
+        let Some(start) = self.config.full_state_start_height else {
+            return Ok(None);
+        };
+        if !self.config.archive
+            || !self
+                .flat
+                .is_readable(&epoch.0)
+                .map_err(|e| err(e.to_string()))?
+        {
+            return Ok(None);
+        }
+        match self
+            .flat
+            .commit_height(&epoch.0)
+            .map_err(|e| err(e.to_string()))?
+        {
+            Some(h) if h >= start => Ok(Some(FullStateView {
                 engine: self.clone(),
                 epoch: *epoch,
-                record,
-                delta,
-                intermediate,
-            }
-        }))
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn full_state_config(
+        &self,
+    ) -> (Option<u64>, Option<cfx_types::Space>) {
+        (
+            self.config.full_state_start_height,
+            self.config.full_state_space,
+        )
     }
 }
 
@@ -710,8 +772,11 @@ impl StorageEngine for StateEngine {
         let StorageVersion::Epoch(epoch) = version else {
             return Ok(Some(Box::new(EmptyView)));
         };
+        if let Some(v) = self.view(&epoch)? {
+            return Ok(Some(Box::new(v)));
+        }
         Ok(self
-            .view(&epoch)?
+            .full_state_view(&epoch)?
             .map(|v| Box::new(v) as Box<dyn StorageView>))
     }
 
@@ -750,6 +815,12 @@ impl StorageEngine for StateEngine {
             * self.n() as u64;
         let bound = view.confirmed_height().saturating_sub(gap);
         let current = self.bound.load(Ordering::Acquire);
+        debug!(
+            "state engine: state confirmed at height {}, \
+             first_available_state_height {}",
+            view.confirmed_height(),
+            bound.max(current)
+        );
         if bound <= current {
             return current;
         }

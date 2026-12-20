@@ -6,8 +6,11 @@
 //! export, and both sides of a snapshot sync.
 
 use crate::{
-    engine::StateEngine, proof::to_trie_proof, record::EpochRecord,
-    view::EpochView, FlatLeaves,
+    engine::StateEngine,
+    proof::to_trie_proof,
+    record::EpochRecord,
+    view::{EpochView, FullStateView},
+    FlatLeaves,
 };
 use cfx_state_trie::{
     delta_key::delta_mpt_padding,
@@ -198,6 +201,55 @@ impl ExportableState for ExportView {
     }
 }
 
+/// The whole state of an archived epoch for the export.
+pub struct FullExportView {
+    view: FullStateView,
+    space: Option<Space>,
+}
+
+impl cfx_storage::StorageView for FullExportView {
+    fn get(&self, key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        self.view.get(key)
+    }
+
+    fn iter_prefix(
+        &self, prefix: StorageKeyWithSpace,
+    ) -> Result<Box<dyn Iterator<Item = cfx_storage::MptKeyValue>>> {
+        self.view.iter_prefix(prefix)
+    }
+}
+
+impl ExportableState for FullExportView {
+    fn read_all_with_callback(
+        &mut self, prefix: StorageKeyWithSpace,
+        callback: &mut dyn FnMut(cfx_storage::MptKeyValue),
+        only_account_key: bool,
+    ) -> Result<()> {
+        let space = self.space;
+        let plain = prefix.to_key_bytes();
+        let end = prefix_end(&plain);
+        scan(
+            &self.view.engine.flat,
+            &self.view.epoch,
+            &plain,
+            end.as_deref(),
+            |k, v| {
+                let key = StorageKeyWithSpace::from_key_bytes_unchecked(k);
+                if space.map_or(true, |s| key.space == s)
+                    && (!only_account_key
+                        || matches!(
+                            key.key,
+                            primitives::StorageKey::AccountKey(_)
+                        ))
+                {
+                    callback((k.to_vec(), v.into()));
+                }
+                Ok(true)
+            },
+        )
+    }
+}
+
 /// A snapshot being restored into the flat store: the chunks are checked
 /// against the manifest, then written as an import of the synced epoch.
 struct FlatRestore {
@@ -266,25 +318,34 @@ impl StateEngine {
 }
 
 impl NodeStorage for StateEngine {
+    /// The root of a committed epoch, whether or not its state can still be
+    /// opened: a restart commits the genesis again after a snapshot sync
+    /// collected its state.
     fn state_root(
         self: Arc<Self>, epoch: &EpochId,
     ) -> Result<Option<StateRoot>> {
-        Ok(self.view(epoch)?.map(|v| v.record.state_root()))
+        Ok(self.record(epoch).map(|r| r.state_root()))
     }
 
+    /// The epoch a snapshot sync restored has no layers of its own here;
+    /// the old engine does not open it for proofs either.
     fn open_provable(
         self: Arc<Self>, epoch: &EpochId,
     ) -> Result<Option<Box<dyn ProvableState>>> {
         Ok(self
             .view(epoch)?
+            .filter(|v| v.record.synced_parent_root.is_none())
             .map(|v| Box::new(v) as Box<dyn ProvableState>))
     }
 
     fn open_exportable(
         self: Arc<Self>, epoch: &EpochId, space: Option<Space>,
     ) -> Result<Option<Box<dyn ExportableState>>> {
-        Ok(self.view(epoch)?.map(|view| {
-            Box::new(ExportView { view, space }) as Box<dyn ExportableState>
+        if let Some(view) = self.view(epoch)? {
+            return Ok(Some(Box::new(ExportView { view, space })));
+        }
+        Ok(self.full_state_view(epoch)?.map(|view| {
+            Box::new(FullExportView { view, space }) as Box<dyn ExportableState>
         }))
     }
 
@@ -469,9 +530,11 @@ impl NodeStorage for StateEngine {
         Ok(())
     }
 
-    fn full_state_start_height(&self) -> Option<u64> { None }
+    fn full_state_start_height(&self) -> Option<u64> {
+        self.full_state_config().0
+    }
 
-    fn full_state_space(&self) -> Option<Space> { None }
+    fn full_state_space(&self) -> Option<Space> { self.full_state_config().1 }
 
     fn notify_genesis_hash(&self, _genesis_hash: EpochId) {}
 

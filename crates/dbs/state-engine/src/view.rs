@@ -35,6 +35,9 @@ pub struct EpochView {
     pub(crate) record: Arc<EpochRecord>,
     pub(crate) delta: TrieVersion,
     pub(crate) intermediate: Option<TrieVersion>,
+    /// Read from the tries alone: an epoch before the first snapshot that
+    /// the flat store has dropped.
+    pub(crate) tries_only: bool,
 }
 
 impl EpochView {
@@ -84,6 +87,23 @@ impl StorageView for EpochView {
     /// The flat store holds the state each epoch reads, the three layers
     /// merged: every write reaches both through the changeset.
     fn get(&self, key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        if self.tries_only {
+            let r = &self.record;
+            let mut layers = vec![(&self.delta, &r.delta_padding)];
+            if let (Some(t), Some(p)) =
+                (&self.intermediate, &r.intermediate_padding)
+            {
+                layers.push((t, p));
+            }
+            for (trie, padding) in layers {
+                if let Some(v) =
+                    trie.get(&to_delta_mpt_key_bytes(&key, padding))
+                {
+                    return Ok((!v.is_empty()).then(|| v.into()));
+                }
+            }
+            return Ok(None);
+        }
         self.engine
             .flat
             .get(&self.epoch.0, &key.to_key_bytes())
@@ -118,5 +138,33 @@ impl StorageView for EpochView {
             }
         }
         Ok(Box::new(result.into_iter()))
+    }
+}
+
+/// The whole state of an epoch read straight from the flat store, as the
+/// old engine's single MPT serves it on an archive node: no layers, so no
+/// proofs and none of the layered lookup's quirks.
+pub struct FullStateView {
+    pub(crate) engine: Arc<StateEngine>,
+    pub(crate) epoch: EpochId,
+}
+
+impl StorageView for FullStateView {
+    fn get(&self, key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        self.engine
+            .flat
+            .get(&self.epoch.0, &key.to_key_bytes())
+            .map_err(flat_err)
+    }
+
+    fn iter_prefix(
+        &self, prefix: StorageKeyWithSpace,
+    ) -> Result<Box<dyn Iterator<Item = MptKeyValue>>> {
+        let items = self
+            .engine
+            .flat
+            .iter_prefix(&self.epoch.0, &prefix.to_key_bytes())
+            .map_err(flat_err)?;
+        Ok(Box::new(items.into_iter()))
     }
 }

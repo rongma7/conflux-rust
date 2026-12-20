@@ -824,3 +824,76 @@ fn snapshot_sync_between_engines() {
         }
     }
 }
+
+/// Every start of a node commits the genesis again and opens its state.
+/// Once collection has moved the flat store past it, the genesis still has
+/// to open, from its delta trie, with the state and root it had.
+#[test]
+fn genesis_opens_after_collection_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let mut rng = ChaChaRng::from_seed([11; 32]);
+    let pool = key_pool(&mut rng, 12);
+    let mut engine = open_new(&dir);
+    let n = N as usize;
+    let mut pivot = vec![];
+    let mut genesis = None;
+    for h in 0..=6 * n {
+        let id = H256::from_low_u64_be(h as u64 + 1);
+        let changeset = random_changeset(&mut rng, &pool);
+        let parent = match h {
+            0 => StorageVersion::Empty,
+            _ => StorageVersion::Epoch(pivot[h - 1]),
+        };
+        let meta = CommitMeta {
+            epoch_id: id,
+            height: h as u64,
+        };
+        let root = engine
+            .clone()
+            .commit(parent, changeset.clone(), meta)
+            .unwrap();
+        if h == 0 {
+            genesis = Some((id, changeset, meta, root));
+        }
+        pivot.push(id);
+    }
+    engine.wait_for_snapshots();
+    // Confirmed epoch by epoch, as consensus does; one more period than
+    // that is kept by default.
+    let mut bound = 0;
+    for height in 0..=5 * N as u64 {
+        bound = engine.notify_state_confirmed(&Confirmed {
+            height,
+            pivot: &pivot,
+        });
+        engine.wait_for_flat_confirmation();
+    }
+    assert_eq!(bound, 4 * N as u64);
+    let (id, changeset, meta, root) = genesis.unwrap();
+    assert!(
+        !engine.flat.is_readable(&id.0).unwrap(),
+        "the flat store still has the genesis; nothing is tested"
+    );
+
+    engine = restart(engine, &dir);
+    let again = engine
+        .clone()
+        .commit(StorageVersion::Empty, changeset.clone(), meta)
+        .unwrap();
+    assert_eq!(again, root);
+    assert_eq!(engine.clone().state_root(&id).unwrap(), Some(root));
+    let view = engine
+        .clone()
+        .open_state(StorageVersion::Epoch(id), OpenOptions::new())
+        .unwrap()
+        .expect("the genesis opens");
+    for desc in &pool.keys {
+        let expect = changeset
+            .get(&desc.plain_key())
+            .cloned()
+            .flatten()
+            .filter(|v| !v.is_empty());
+        assert_eq!(desc.with(|k| view.get(k).unwrap()), expect);
+    }
+}

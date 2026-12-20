@@ -283,12 +283,15 @@ pub fn initialize_common_modules(
         }
         "flat" => {
             let mut engine_config = EngineConfig::new(
-                Path::new(&conf.raw_conf.conflux_data_dir).join("state_engine"),
+                storage_config.path_storage_dir.join("state_engine"),
                 snapshot_epoch_count,
             );
             engine_config.additional_maintained_snapshot_count =
                 conf.raw_conf.additional_maintained_snapshot_count;
             engine_config.archive = matches!(node_type, NodeType::Archive);
+            engine_config.full_state_start_height =
+                storage_config.full_state_start_height();
+            engine_config.full_state_space = storage_config.single_mpt_space;
             StateEngine::open(engine_config).map_err(|e| {
                 format!("Failed to open the state engine: {}", e)
             })?
