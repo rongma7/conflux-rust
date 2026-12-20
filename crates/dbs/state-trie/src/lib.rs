@@ -4,9 +4,22 @@
 
 //! The Conflux state trie, independent of any storage backend.
 //!
+//! - [`merkle`]: the node and path hashing rules every one of the three state
+//!   tries (snapshot, intermediate, delta) uses.
 //! - [`delta_key`]: the padded key layout of the intermediate and delta tries.
+//! - [`mem_trie`]: an in-memory, copy-on-write trie. One value of
+//!   [`mem_trie::TrieVersion`] is one version; versions derived from each other
+//!   share every node neither of them changed.
+//! - [`oracle`]: a slow reference that computes a root straight from a sorted
+//!   key set, used to check the incremental code.
 
 #[macro_use]
 extern crate lazy_static;
 
 pub mod delta_key;
+pub mod mem_trie;
+pub mod merkle;
+pub mod nibbles;
+pub mod oracle;
+
+pub use mem_trie::{ProofNode, TrieVersion};
