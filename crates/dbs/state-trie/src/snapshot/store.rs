@@ -111,7 +111,7 @@ pub struct MergeReport {
     pub bytes_written: u64,
     /// Walking the changes and hashing.
     pub compute: Duration,
-    /// Reading the rows the new version overwrites, for the undo layer.
+    /// Building the write batch, undo layer included.
     pub undo: Duration,
     pub write: Duration,
 }
@@ -221,10 +221,14 @@ impl SnapshotStore {
         Ok(View {
             store: self,
             id: *id,
+            capture: None,
         })
     }
 
-    fn row_at(&self, id: &H256, pos: &[u8]) -> Result<Option<Row>> {
+    /// The row of version `id` at `pos`; `capture` keeps the stored bytes.
+    fn row_at(
+        &self, id: &H256, pos: &[u8], capture: Option<&Capture>,
+    ) -> Result<Option<Row>> {
         let versions = self.versions.read();
         let mut v = versions
             .map
@@ -234,17 +238,19 @@ impl SnapshotStore {
             if let Some(entry) =
                 self.db.get_cf(self.cf(CF_LAYER), &layer_key(v.vid, pos))?
             {
-                return match entry[0] {
-                    0 => Ok(None),
-                    _ => Row::decode(&entry[1..]).map(Some),
-                };
+                let row = (entry[0] != 0).then(|| &entry[1..]);
+                if let Some(c) = capture {
+                    c.put(pos, row);
+                }
+                return row.map(Row::decode).transpose();
             }
             v = &versions.map[&link];
         }
-        match self.db.get_cf(self.cf(CF_BASE), pos)? {
-            None => Ok(None),
-            Some(r) => Row::decode(&r).map(Some),
+        let row = self.db.get_cf(self.cf(CF_BASE), pos)?;
+        if let Some(c) = capture {
+            c.put(pos, row.as_deref());
         }
+        row.as_deref().map(Row::decode).transpose()
     }
 
     /// For building the first version: write rows straight into the base.
@@ -301,15 +307,24 @@ impl SnapshotStore {
         if self.versions.read().map.contains_key(&id) {
             return Err(format!("snapshot version {:?} exists", id));
         }
+        let on_base = self.base() == Some(*parent);
+        // On the base, the undo layer needs the rows the merge overwrites.
+        // The merge reads each of them on its way down, except at positions
+        // where the old version has no row: inside an old compressed path
+        // (a split) or under an old leaf or empty slot (new subtrees).
+        let capture = Capture::default();
+        let view = View {
+            capture: on_base.then_some(&capture),
+            ..self.view(parent)?
+        };
         let t = Instant::now();
-        let out = merge(&self.view(parent)?, leaves, changes)?;
+        let out = merge(&view, leaves, changes)?;
         let compute = t.elapsed();
 
         let t = Instant::now();
         let current = self.versions.read().clone();
         let parent_info = current.map[parent];
         let vid = current.map.values().map(|v| v.vid).max().unwrap_or(0) + 1;
-        let on_base = current.base == Some(*parent);
         let batch = WriteBatch::new();
         let (base, layer) = (self.cf(CF_BASE), self.cf(CF_LAYER));
         let mut bytes = 0u64;
@@ -318,7 +333,15 @@ impl SnapshotStore {
             bytes += (pos.len() + row.as_ref().map_or(0, |r| r.len())) as u64;
             deleted += row.is_none() as u64;
             if on_base {
-                let old = self.db.get_cf(base, pos)?;
+                let old = capture.take(pos);
+                // Release builds of this workspace keep debug assertions on,
+                // so check with a read only under the unit tests.
+                #[cfg(test)]
+                assert_eq!(
+                    old,
+                    self.db.get_cf(base, pos)?.map(|r| r.to_vec()),
+                    "the merge read every row it overwrites"
+                );
                 batch.put_cf(
                     layer,
                     &layer_key(parent_info.vid, pos),
@@ -507,11 +530,43 @@ impl SnapshotStore {
 pub struct View<'a> {
     store: &'a SnapshotStore,
     id: H256,
+    capture: Option<&'a Capture>,
 }
 
 impl RowSource for View<'_> {
     fn row(&self, pos: &[u8]) -> Result<Option<Row>> {
-        self.store.row_at(&self.id, pos)
+        self.store.row_at(&self.id, pos, self.capture)
+    }
+}
+
+/// Rows a merge read, as stored, by position; sharded for parallel readers.
+struct Capture {
+    shards: Vec<Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>>,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Capture {
+            shards: (0..16).map(|_| Mutex::new(HashMap::new())).collect(),
+        }
+    }
+}
+
+impl Capture {
+    fn shard(&self, pos: &[u8]) -> &Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>> {
+        &self.shards[pos.get(1).copied().unwrap_or(0) as usize & 15]
+    }
+
+    fn put(&self, pos: &[u8], row: Option<&[u8]>) {
+        self.shard(pos)
+            .lock()
+            .entry(pos.to_vec())
+            .or_insert_with(|| row.map(|r| r.to_vec()));
+    }
+
+    /// The row read at `pos`; none was read where the old version has none.
+    fn take(&self, pos: &[u8]) -> Option<Vec<u8>> {
+        self.shard(pos).lock().remove(pos).flatten()
     }
 }
 
