@@ -2096,6 +2096,7 @@ dependencies = [
  "keccak-hash",
  "lazy_static",
  "primitives",
+ "rayon",
  "rlp 0.6.1",
  "serde",
  "tikv-jemallocator",

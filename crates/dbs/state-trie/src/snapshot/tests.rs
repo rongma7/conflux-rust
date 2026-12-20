@@ -1,0 +1,329 @@
+// Copyright 2019 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use super::*;
+use crate::{oracle::trie_root, TrieVersion};
+use std::collections::BTreeMap;
+
+type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as u32
+    }
+
+    fn below(&mut self, n: u32) -> u32 { self.next() % n }
+}
+
+/// Short keys over bytes that differ in the high nibble, the low nibble or
+/// both, so paths split and merge at odd and even depths; now and then a
+/// long key, to cross the 63-step mark of the path hash.
+fn key(r: &mut Lcg) -> Vec<u8> {
+    const BYTES: [u8; 5] = [0x00, 0x01, 0x10, 0x11, 0x22];
+    let mut k = if r.below(20) == 0 {
+        vec![0x77; 40]
+    } else {
+        vec![]
+    };
+    let len = 1 + r.below(4) as usize;
+    k.extend((0..len).map(|_| BYTES[r.below(5) as usize]));
+    k
+}
+
+fn value(r: &mut Lcg) -> Vec<u8> {
+    (0..1 + r.below(3)).map(|_| r.next() as u8).collect()
+}
+
+fn random_map(r: &mut Lcg, n: usize) -> Map {
+    (0..n).map(|_| (key(r), value(r))).collect()
+}
+
+struct MapRows<'a>(&'a Rows);
+
+impl RowSource for MapRows<'_> {
+    fn row(&self, pos: &[u8]) -> Result<Option<Row>> {
+        self.0.get(pos).map(|r| Row::decode(r)).transpose()
+    }
+}
+
+struct MapLeaves<'a>(&'a Map);
+
+impl LeafSource for MapLeaves<'_> {
+    fn leaf_under(&self, pos: &[u8]) -> Result<(Vec<u8>, Box<[u8]>)> {
+        let mut lo: Vec<u8> = pos
+            .chunks(2)
+            .map(|p| p[0] << 4 | p.get(1).copied().unwrap_or(0))
+            .collect();
+        if pos.is_empty() {
+            lo.clear();
+        }
+        let (k, v) = self
+            .0
+            .range(lo..)
+            .next()
+            .ok_or_else(|| format!("no leaf under {:?}", pos))?;
+        let n = key_to_nibbles(k);
+        if !n.starts_with(pos) {
+            return Err(format!("no leaf under {:?}", pos));
+        }
+        Ok((n, v.clone().into_boxed_slice()))
+    }
+}
+
+fn build_rows(map: &Map) -> (MerkleHash, Rows) {
+    let mut rows = Rows::new();
+    let mut b = Builder::new(|pos: &[u8], row: Vec<u8>| {
+        assert!(
+            rows.insert(pos.to_vec(), row).is_none(),
+            "row written twice"
+        );
+        Ok(())
+    });
+    for (k, v) in map {
+        b.push(k, v.clone().into_boxed_slice()).unwrap();
+    }
+    let parts = b.finish().unwrap();
+    let root = parts
+        .emit(|pos, row| {
+            rows.insert(pos.to_vec(), row);
+            Ok(())
+        })
+        .unwrap();
+    (root, rows)
+}
+
+fn apply(rows: &mut Rows, writes: &merge::Writes) {
+    for (pos, row) in writes {
+        match row {
+            Some(r) => rows.insert(pos.clone(), r.clone()),
+            None => rows.remove(pos),
+        };
+    }
+}
+
+/// Every row reachable from the root of `src`.
+fn reachable(src: &impl RowSource) -> Rows {
+    fn walk(src: &impl RowSource, pos: &mut Vec<u8>, out: &mut Rows) {
+        let row = src.row(pos).unwrap().expect("a branch child has a row");
+        let mut end = pos.clone();
+        end.extend_from_slice(&row.path);
+        for j in 0..16u8 {
+            if let Some(c) = row.child(j) {
+                if c.is_branch {
+                    let mut p = end.clone();
+                    p.push(j);
+                    walk(src, &mut p, out);
+                }
+            }
+        }
+        out.insert(pos.clone(), row.encode());
+    }
+    let mut out = Rows::new();
+    if src.row(&[]).unwrap().is_some() {
+        walk(src, &mut vec![], &mut out);
+    }
+    out
+}
+
+fn mem_trie(map: &Map) -> TrieVersion {
+    let mut t = TrieVersion::new();
+    for (k, v) in map {
+        t.insert(k, v.clone().into_boxed_slice());
+    }
+    t
+}
+
+/// Proofs and exact nodes of `rows` match those of the in-memory trie of
+/// the same keys, for every key and for keys that are not there.
+fn check_reads(rows: &impl RowSource, map: &Map, r: &mut Lcg) {
+    let t = mem_trie(map);
+    let leaves = MapLeaves(map);
+    let probes: Vec<Vec<u8>> =
+        map.keys().cloned().chain((0..50).map(|_| key(r))).collect();
+    for k in probes {
+        assert_eq!(
+            proof(rows, &leaves, &k).unwrap(),
+            t.proof(&k),
+            "proof of {:?}",
+            k
+        );
+        let ours = exact_node(rows, &leaves, &k).unwrap();
+        let theirs = t.exact_node(&k).map(|e| ExactNode {
+            node_merkle: e.node_merkle,
+            value: e.value.map(Box::from),
+        });
+        assert_eq!(ours, theirs, "exact node of {:?}", k);
+    }
+}
+
+#[test]
+fn row_roundtrip() {
+    let mut r = Lcg(3);
+    for path_len in [0usize, 1, 2, 7, 64] {
+        let mut row = Row {
+            path: (0..path_len).map(|_| r.below(16) as u8).collect(),
+            value: None,
+            children: crate::merkle::NULL_CHILDREN,
+            branch_mask: 0,
+        };
+        for j in [0usize, 5, 15] {
+            row.children[j] = keccak_hash::keccak([j as u8]);
+        }
+        row.branch_mask = 1 << 5;
+        assert_eq!(Row::decode(&row.encode()).unwrap(), row);
+        row.value = Some(Box::from(&b"xyz"[..]));
+        assert_eq!(Row::decode(&row.encode()).unwrap(), row);
+        row.value = Some(Box::from(&b""[..]));
+        assert_eq!(Row::decode(&row.encode()).unwrap(), row);
+    }
+}
+
+#[test]
+fn build_matches_oracle_and_reads_match_mem_trie() {
+    let mut r = Lcg(11);
+    for n in [0usize, 1, 2, 3, 10, 60, 300] {
+        for _ in 0..8 {
+            let map = random_map(&mut r, n);
+            let (root, rows) = build_rows(&map);
+            assert_eq!(root, trie_root(&map));
+            assert_eq!(super::root(&MapRows(&rows)).unwrap(), root);
+            assert_eq!(reachable(&MapRows(&rows)), rows, "no stray rows");
+            check_reads(&MapRows(&rows), &map, &mut r);
+        }
+    }
+}
+
+#[test]
+fn build_in_parts_equals_one_build() {
+    let mut r = Lcg(12);
+    for _ in 0..20 {
+        let map = random_map(&mut r, 200);
+        let (root, rows) = build_rows(&map);
+        let mut parts_rows = Rows::new();
+        let mut parts = RootParts::empty();
+        for first in 0..16u8 {
+            let mut b = Builder::new(|pos: &[u8], row: Vec<u8>| {
+                parts_rows.insert(pos.to_vec(), row);
+                Ok(())
+            });
+            for (k, v) in map.iter().filter(|(k, _)| k[0] >> 4 == first) {
+                b.push(k, v.clone().into_boxed_slice()).unwrap();
+            }
+            parts.absorb(&b.finish().unwrap());
+        }
+        let root2 = parts
+            .emit(|pos, row| {
+                parts_rows.insert(pos.to_vec(), row);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(root2, root);
+        assert_eq!(parts_rows, rows);
+    }
+}
+
+fn random_changes(
+    r: &mut Lcg, map: &Map, n: usize,
+) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
+    let keys: Vec<&Vec<u8>> = map.keys().collect();
+    let mut changes = BTreeMap::new();
+    for _ in 0..n {
+        let k = if !keys.is_empty() && r.below(2) == 0 {
+            keys[r.below(keys.len() as u32) as usize].clone()
+        } else {
+            key(r)
+        };
+        // Deletes are common, so subtrees empty out and paths fold.
+        let v = if r.below(5) < 2 {
+            None
+        } else {
+            Some(value(r).into_boxed_slice())
+        };
+        changes.insert(k, v);
+    }
+    changes.into_iter().collect()
+}
+
+fn apply_to_map(map: &mut Map, changes: &[(Vec<u8>, Option<Box<[u8]>>)]) {
+    for (k, v) in changes {
+        match v {
+            Some(v) => map.insert(k.clone(), v.to_vec()),
+            None => map.remove(k),
+        };
+    }
+}
+
+#[test]
+fn merge_matches_a_fresh_build() {
+    let mut r = Lcg(21);
+    for round in 0..300 {
+        let mut map = random_map(&mut r, [0, 1, 5, 40, 200][round % 5]);
+        let (_, mut rows) = build_rows(&map);
+        for _ in 0..5 {
+            let n = 1 + r.below(60) as usize;
+            let changes = random_changes(&mut r, &map, n);
+            let out =
+                merge(&MapRows(&rows), &MapLeaves(&map), &changes).unwrap();
+            apply_to_map(&mut map, &changes);
+            apply(&mut rows, &out.writes);
+            let (root, fresh) = build_rows(&map);
+            assert_eq!(out.root, trie_root(&map));
+            assert_eq!(out.root, root);
+            assert_eq!(
+                rows, fresh,
+                "the merged row table equals a fresh build"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_in_parallel_matches_a_fresh_build() {
+    // Enough changes for the top levels to split across threads.
+    let mut r = Lcg(22);
+    let mut map: Map = (0..3000u32)
+        .map(|i| {
+            (
+                keccak_hash::keccak(i.to_be_bytes()).as_bytes()[..6].to_vec(),
+                value(&mut r),
+            )
+        })
+        .collect();
+    let (_, mut rows) = build_rows(&map);
+    for round in 0..4u32 {
+        let mut changes = BTreeMap::new();
+        let keys: Vec<Vec<u8>> = map.keys().cloned().collect();
+        for i in 0..1500u32 {
+            let k = if i % 3 == 0 {
+                keccak_hash::keccak((round * 10000 + i + 5000).to_be_bytes())
+                    .as_bytes()[..6]
+                    .to_vec()
+            } else {
+                keys[r.below(keys.len() as u32) as usize].clone()
+            };
+            changes.insert(
+                k,
+                if i % 4 == 0 {
+                    None
+                } else {
+                    Some(value(&mut r).into_boxed_slice())
+                },
+            );
+        }
+        let changes: Vec<_> = changes.into_iter().collect();
+        let out = merge(&MapRows(&rows), &MapLeaves(&map), &changes).unwrap();
+        apply_to_map(&mut map, &changes);
+        apply(&mut rows, &out.writes);
+        let (root, fresh) = build_rows(&map);
+        assert_eq!(out.root, root);
+        assert_eq!(rows, fresh);
+    }
+}

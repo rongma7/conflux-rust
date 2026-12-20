@@ -1,5 +1,5 @@
 [package]
-description = "Conflux state trie: Merkle rules, key encoding and the in-memory versioned trie"
+description = "Conflux state trie: Merkle rules, key encoding, the in-memory versioned trie and the snapshot node table"
 homepage = "https://www.confluxnetwork.org"
 license = "GPL-3.0"
 name = "cfx-state-trie"
@@ -11,6 +11,7 @@ cfx-types = { workspace = true }
 keccak-hash = { workspace = true }
 lazy_static = { workspace = true }
 primitives = { workspace = true }
+rayon = { workspace = true }
 rlp = { workspace = true }
 serde = { workspace = true }
 
