@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::{oracle::trie_root, TrieVersion};
-use std::collections::BTreeMap;
+use cfx_types::H256;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -325,5 +326,79 @@ fn merge_in_parallel_matches_a_fresh_build() {
         let (root, fresh) = build_rows(&map);
         assert_eq!(out.root, root);
         assert_eq!(rows, fresh);
+    }
+}
+
+fn id(n: u64) -> H256 { H256::from_low_u64_be(n) }
+
+/// Every version the store holds reads back as a fresh build of its keys.
+fn check_store(store: &SnapshotStore, maps: &BTreeMap<H256, Map>, r: &mut Lcg) {
+    let ids: BTreeSet<H256> = store.version_ids().into_iter().collect();
+    assert_eq!(ids, maps.keys().copied().collect());
+    for (v, map) in maps {
+        let (root, fresh) = build_rows(map);
+        let view = store.view(v).unwrap();
+        assert_eq!(store.root(v), Some(root));
+        assert_eq!(super::root(&view).unwrap(), root);
+        assert_eq!(reachable(&view), fresh, "rows of version {:?}", v);
+        check_reads(&view, map, r);
+    }
+}
+
+#[test]
+fn store_keeps_versions_across_merges_forks_and_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Lcg(31);
+    for trial in 0..6u64 {
+        let path = dir.path().join(format!("t{}", trial));
+        let mut store = SnapshotStore::open(&path, 8 << 20).unwrap();
+        let mut maps: BTreeMap<H256, Map> = BTreeMap::new();
+        let genesis = random_map(&mut r, 150);
+        {
+            let mut w = store.bulk_writer().unwrap();
+            let mut b =
+                Builder::new(|pos: &[u8], row: Vec<u8>| w.put(pos, row));
+            for (k, v) in &genesis {
+                b.push(k, v.clone().into_boxed_slice()).unwrap();
+            }
+            let parts = b.finish().unwrap();
+            drop(w);
+            store.finish_bulk(id(1), parts).unwrap();
+        }
+        maps.insert(id(1), genesis);
+        check_store(&store, &maps, &mut r);
+        let mut next_id = 2u64;
+        for step in 0..30 {
+            let live: Vec<H256> = maps.keys().copied().collect();
+            let action = r.below(10);
+            if action < 6 || live.len() == 1 {
+                // Mostly on the base, sometimes a fork off another version.
+                let parent = if r.below(3) == 0 {
+                    live[r.below(live.len() as u32) as usize]
+                } else {
+                    store.base().unwrap()
+                };
+                let pmap = maps[&parent].clone();
+                let n = 1 + r.below(40) as usize;
+                let changes = random_changes(&mut r, &pmap, n);
+                let report = store
+                    .merge(&parent, id(next_id), &changes, &MapLeaves(&pmap))
+                    .unwrap();
+                let mut m = pmap;
+                apply_to_map(&mut m, &changes);
+                assert_eq!(report.root, trie_root(&m));
+                maps.insert(id(next_id), m);
+                next_id += 1;
+            } else {
+                let victim = live[r.below(live.len() as u32) as usize];
+                store.drop_version(&victim).unwrap();
+                maps.remove(&victim);
+            }
+            if step % 7 == 6 {
+                drop(store);
+                store = SnapshotStore::open(&path, 8 << 20).unwrap();
+            }
+            check_store(&store, &maps, &mut r);
+        }
     }
 }

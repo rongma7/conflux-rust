@@ -2095,10 +2095,13 @@ dependencies = [
  "cfx-types",
  "keccak-hash",
  "lazy_static",
+ "parking_lot 0.12.1",
  "primitives",
  "rayon",
  "rlp 0.6.1",
+ "rocksdb",
  "serde",
+ "tempfile",
  "tikv-jemallocator",
 ]
 

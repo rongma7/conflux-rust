@@ -10,11 +10,14 @@ edition = "2021"
 cfx-types = { workspace = true }
 keccak-hash = { workspace = true }
 lazy_static = { workspace = true }
+parking_lot = { workspace = true }
 primitives = { workspace = true }
 rayon = { workspace = true }
 rlp = { workspace = true }
+rocksdb = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
 primitives = { workspace = true, features = ["test_no_account_length_check"] }
+tempfile = { workspace = true }
 tikv-jemallocator = { workspace = true }

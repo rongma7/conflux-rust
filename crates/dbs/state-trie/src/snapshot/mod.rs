@@ -21,14 +21,17 @@
 //! - [`merge`]: apply a sorted batch of changes to one version, producing the
 //!   rows of the next version.
 //! - [`build`]: build every row from a sorted key-value stream.
+//! - [`store`]: the rows of several versions in RocksDB.
 //! - [`proof`] and [`exact_node`]: read paths for light-client proofs and
 //!   storage roots.
 
 pub mod build;
 pub mod merge;
+pub mod store;
 
 pub use build::{Builder, RootParts};
 pub use merge::{merge, MergeOutput, MergeStats};
+pub use store::SnapshotStore;
 
 use crate::{
     mem_trie::ProofNode,
