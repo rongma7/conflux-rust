@@ -1,0 +1,19 @@
+[package]
+description = "Wrapper of the cfx-storage2 multi-version flat key-value store, isolated from the host project's ethereum-types version."
+homepage = "https://www.confluxnetwork.org"
+license = "GPL-3.0"
+name = "storage2-flat"
+version = "1.0.0"
+edition = "2021"
+
+# The flat store is used without LVMT (`default-features = false`), so the
+# AMT and elliptic curve libraries are not built for it.
+[dependencies]
+cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "10a087c", default-features = false }
+ethereum-types = "0.9"
+parking_lot = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

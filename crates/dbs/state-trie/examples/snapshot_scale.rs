@@ -34,8 +34,8 @@ use cfx_types::H256;
 use keccak_hash::keccak;
 use rayon::prelude::*;
 use rocksdb::{
-    BlockBasedOptions, Cache, DBOptions, LRUCacheOptions, SeekKey, Writable,
-    WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, Cache, Direction, IteratorMode, Options, WriteBatch,
+    WriteOptions, DB,
 };
 use std::{
     path::{Path, PathBuf},
@@ -127,28 +127,18 @@ fn value(seed: &[u8], round: u64, account: bool) -> Box<[u8]> {
 }
 
 fn open_kv(path: &Path) -> DB {
-    let mut opts = DBOptions::new();
+    let mut opts = Options::default();
     opts.create_if_missing(true);
     opts.set_max_background_jobs(4);
     opts.set_max_open_files(4096);
-    let mut cache_opts = LRUCacheOptions::new();
-    cache_opts.set_capacity(1 << 30);
-    let cache = Cache::new_lru_cache(cache_opts);
-    let mut bb = BlockBasedOptions::new();
+    let cache = Cache::new_lru_cache(1 << 30).unwrap();
+    let mut bb = BlockBasedOptions::default();
     bb.set_block_cache(&cache);
-    bb.set_bloom_filter(10, false);
-    let mut cf = rocksdb::ColumnFamilyOptions::new();
-    cf.set_block_based_table_factory(&bb);
-    cf.set_write_buffer_size(128 << 20);
-    cf.set_target_file_size_base(64 << 20);
-    DB::open_cf(
-        opts,
-        path.to_str().unwrap(),
-        vec![rocksdb::rocksdb_options::ColumnFamilyDescriptor::new(
-            "default", cf,
-        )],
-    )
-    .unwrap()
+    bb.set_bloom_filter(10.0, false);
+    opts.set_block_based_table_factory(&bb);
+    opts.set_write_buffer_size(128 << 20);
+    opts.set_target_file_size_base(64 << 20);
+    DB::open(&opts, path).unwrap()
 }
 
 struct KvLeaves<'a>(&'a DB);
@@ -159,12 +149,12 @@ impl LeafSource for KvLeaves<'_> {
             .chunks(2)
             .map(|p| p[0] << 4 | p.get(1).copied().unwrap_or(0))
             .collect();
-        let mut it = self.0.iter();
-        it.seek(SeekKey::Key(&lo))?;
-        if it.valid()? {
-            let n = key_to_nibbles(it.key());
+        let mode = IteratorMode::From(&lo, Direction::Forward);
+        if let Some(item) = self.0.iterator(mode).next() {
+            let (k, v) = item.map_err(|e| e.to_string())?;
+            let n = key_to_nibbles(&k);
             if n.starts_with(pos) {
-                return Ok((n, it.value().into()));
+                return Ok((n, v));
             }
         }
         Err(format!("no leaf under {:?}", pos))
@@ -172,7 +162,7 @@ impl LeafSource for KvLeaves<'_> {
 }
 
 fn no_wal() -> WriteOptions {
-    let mut o = WriteOptions::new();
+    let mut o = WriteOptions::default();
     o.disable_wal(true);
     o
 }
@@ -278,14 +268,14 @@ fn generate(dir: &Path, total: u64, threads: usize) {
                 let lo = addrs.partition_point(|(a, _)| a[0] >> 4 < nib);
                 let hi = addrs.partition_point(|(a, _)| a[0] >> 4 <= nib);
                 let mut rows = store.bulk_writer().unwrap();
-                let kv_batch = WriteBatch::new();
+                let mut kv_batch = WriteBatch::default();
                 let mut builder =
                     Builder::new(|pos: &[u8], row: Vec<u8>| rows.put(pos, row));
                 let mut emit = |key: Vec<u8>, v: Box<[u8]>| {
-                    kv_batch.put(&key, &v).unwrap();
-                    if kv_batch.count() >= 1 << 16 {
-                        kv.write_opt(&kv_batch, &no_wal()).unwrap();
-                        kv_batch.clear();
+                    kv_batch.put(&key, &v);
+                    if kv_batch.len() >= 1 << 16 {
+                        kv.write_opt(std::mem::take(&mut kv_batch), &no_wal())
+                            .unwrap();
                         keys_done.fetch_add(1 << 16, Ordering::Relaxed);
                     }
                     builder.push(&key, v).unwrap();
@@ -312,7 +302,7 @@ fn generate(dir: &Path, total: u64, threads: usize) {
                 }
                 drop(emit);
                 let parts = builder.finish().unwrap();
-                kv.write_opt(&kv_batch, &no_wal()).unwrap();
+                kv.write_opt(kv_batch, &no_wal()).unwrap();
                 rows.flush().unwrap();
                 parts
             })
@@ -326,7 +316,7 @@ fn generate(dir: &Path, total: u64, threads: usize) {
     let root = store
         .finish_bulk(H256::from_low_u64_be(0), root_parts)
         .unwrap();
-    kv.flush(true).unwrap();
+    kv.flush().unwrap();
     println!(
         "built in {:.1} s, root {:?}, rss/hwm {:?} MB",
         t.elapsed().as_secs_f64(),
@@ -336,7 +326,7 @@ fn generate(dir: &Path, total: u64, threads: usize) {
 
     let t = Instant::now();
     store.compact().unwrap();
-    kv.compact_range(None, None);
+    kv.compact_range(None::<&[u8]>, None::<&[u8]>);
     println!(
         "compacted in {:.1} s; disk: trie {} MB, kv {} MB",
         t.elapsed().as_secs_f64(),
@@ -444,14 +434,14 @@ fn merge_rounds(dir: &Path, rounds: u64, n: usize, threads: usize) {
             report.bytes_written as f64 / 1e6,
             rss_mb()
         );
-        let batch = WriteBatch::new();
+        let mut batch = WriteBatch::default();
         for (k, v) in &changes {
             match v {
-                Some(v) => batch.put(k, v).unwrap(),
-                None => batch.delete(k).unwrap(),
+                Some(v) => batch.put(k, v),
+                None => batch.delete(k),
             }
         }
-        kv.write(&batch).unwrap();
+        kv.write(batch).unwrap();
         parent = id;
     }
     store.compact().unwrap();
@@ -472,11 +462,14 @@ fn verify(dir: &Path, threads: usize) {
             .into_par_iter()
             .map(|nib| {
                 let mut b = Builder::new(|_: &[u8], _: Vec<u8>| Ok(()));
-                let mut it = kv.iter();
-                it.seek(SeekKey::Key(&[nib << 4])).unwrap();
-                while it.valid().unwrap() && it.key()[0] >> 4 == nib {
-                    b.push(it.key(), it.value().into()).unwrap();
-                    it.next().unwrap();
+                let from = [nib << 4];
+                let mode = IteratorMode::From(&from, Direction::Forward);
+                for item in kv.iterator(mode) {
+                    let (k, v) = item.unwrap();
+                    if k[0] >> 4 != nib {
+                        break;
+                    }
+                    b.push(&k, v).unwrap();
                 }
                 b.finish().unwrap()
             })

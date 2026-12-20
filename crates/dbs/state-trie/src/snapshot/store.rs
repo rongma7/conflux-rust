@@ -30,9 +30,9 @@ use cfx_types::H256;
 use parking_lot::{Mutex, RwLock};
 use primitives::MerkleHash;
 use rocksdb::{
-    rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, CFHandle,
-    Cache, ColumnFamilyOptions, DBCompressionType, DBOptions, LRUCacheOptions,
-    SeekKey, Writable, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor,
+    DBCompressionType, Direction, IteratorMode, Options, WriteBatch,
+    WriteOptions, DB,
 };
 use std::{
     collections::HashMap,
@@ -45,6 +45,8 @@ const CF_LAYER: &str = "layer";
 const CF_META: &str = "meta";
 const META_BASE: &[u8] = b"base";
 const META_VERSION: u8 = b'v';
+
+fn db_err(e: rocksdb::Error) -> String { format!("snapshot store: {}", e) }
 
 pub struct SnapshotStore {
     db: DB,
@@ -142,56 +144,49 @@ fn meta_key(id: &H256) -> Vec<u8> {
     k
 }
 
-fn cf_options(cache: &Cache) -> ColumnFamilyOptions {
-    let mut bb = BlockBasedOptions::new();
+fn cf_options(cache: &Cache) -> Options {
+    let mut bb = BlockBasedOptions::default();
     bb.set_block_cache(cache);
-    bb.set_bloom_filter(10, false);
+    bb.set_bloom_filter(10.0, false);
     bb.set_cache_index_and_filter_blocks(true);
-    let mut cf = ColumnFamilyOptions::new();
+    let mut cf = Options::default();
     cf.set_block_based_table_factory(&bb);
     cf.set_write_buffer_size(128 << 20);
     cf.set_max_write_buffer_number(4);
     cf.set_target_file_size_base(64 << 20);
     // Hashes do not compress; positions are prefix-compressed by the block
     // format anyway.
-    cf.compression(DBCompressionType::No);
+    cf.set_compression_type(DBCompressionType::None);
     cf
 }
 
 impl SnapshotStore {
     pub fn open(path: &Path, cache_bytes: usize) -> Result<Self> {
-        let mut opts = DBOptions::new();
+        let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
         opts.set_max_background_jobs(4);
         opts.set_max_open_files(4096);
-        let mut cache_opts = LRUCacheOptions::new();
-        cache_opts.set_capacity(cache_bytes);
-        let cache = Cache::new_lru_cache(cache_opts);
+        let cache = Cache::new_lru_cache(cache_bytes).map_err(db_err)?;
         let cfds = vec![
-            ColumnFamilyDescriptor::new("default", ColumnFamilyOptions::new()),
             ColumnFamilyDescriptor::new(CF_BASE, cf_options(&cache)),
             ColumnFamilyDescriptor::new(CF_LAYER, cf_options(&cache)),
-            ColumnFamilyDescriptor::new(CF_META, ColumnFamilyOptions::new()),
+            ColumnFamilyDescriptor::new(CF_META, Options::default()),
         ];
-        let path = path.to_str().ok_or("snapshot store path is not UTF-8")?;
-        let db = DB::open_cf(opts, path, cfds)?;
+        let db = DB::open_cf_descriptors(&opts, path, cfds).map_err(db_err)?;
         let mut versions = Versions::default();
         {
             let meta = db.cf_handle(CF_META).unwrap();
-            let mut it = db.iter_cf(meta);
-            it.seek(SeekKey::Start)?;
-            while it.valid()? {
-                let (k, v) = (it.key(), it.value());
-                if k == META_BASE {
-                    versions.base = Some(H256::from_slice(v));
+            for item in db.iterator_cf(meta, IteratorMode::Start) {
+                let (k, v) = item.map_err(db_err)?;
+                if &*k == META_BASE {
+                    versions.base = Some(H256::from_slice(&v));
                 } else if k.first() == Some(&META_VERSION) && k.len() == 33 {
                     versions.map.insert(
                         H256::from_slice(&k[1..]),
-                        VersionInfo::decode(v)?,
+                        VersionInfo::decode(&v)?,
                     );
                 }
-                it.next()?;
             }
         }
         Ok(SnapshotStore {
@@ -201,7 +196,9 @@ impl SnapshotStore {
         })
     }
 
-    fn cf(&self, name: &str) -> &CFHandle { self.db.cf_handle(name).unwrap() }
+    fn cf(&self, name: &str) -> &ColumnFamily {
+        self.db.cf_handle(name).unwrap()
+    }
 
     pub fn root(&self, id: &H256) -> Option<MerkleHash> {
         self.versions.read().map.get(id).map(|v| v.root)
@@ -235,8 +232,10 @@ impl SnapshotStore {
             .get(id)
             .ok_or_else(|| format!("no snapshot version {:?}", id))?;
         while let Some(link) = v.link {
-            if let Some(entry) =
-                self.db.get_cf(self.cf(CF_LAYER), &layer_key(v.vid, pos))?
+            if let Some(entry) = self
+                .db
+                .get_pinned_cf(self.cf(CF_LAYER), &layer_key(v.vid, pos))
+                .map_err(db_err)?
             {
                 let row = (entry[0] != 0).then(|| &entry[1..]);
                 if let Some(c) = capture {
@@ -246,7 +245,10 @@ impl SnapshotStore {
             }
             v = &versions.map[&link];
         }
-        let row = self.db.get_cf(self.cf(CF_BASE), pos)?;
+        let row = self
+            .db
+            .get_pinned_cf(self.cf(CF_BASE), pos)
+            .map_err(db_err)?;
         if let Some(c) = capture {
             c.put(pos, row.as_deref());
         }
@@ -263,7 +265,7 @@ impl SnapshotStore {
         }
         Ok(BulkWriter {
             store: self,
-            batch: WriteBatch::new(),
+            batch: WriteBatch::default(),
             rows: 0,
         })
     }
@@ -280,18 +282,20 @@ impl SnapshotStore {
                 "bulk load into a snapshot store that has versions".into()
             );
         }
-        let batch = WriteBatch::new();
-        let root =
-            parts.emit(|pos, row| batch.put_cf(self.cf(CF_BASE), pos, &row))?;
+        let mut batch = WriteBatch::default();
+        let root = parts.emit(|pos, row| {
+            batch.put_cf(self.cf(CF_BASE), pos, &row);
+            Ok(())
+        })?;
         let info = VersionInfo {
             vid: 0,
             link: None,
             root,
         };
-        batch.put_cf(self.cf(CF_META), &meta_key(&id), &info.encode())?;
-        batch.put_cf(self.cf(CF_META), META_BASE, id.as_bytes())?;
-        self.db.write(&batch)?;
-        self.db.flush(true)?;
+        batch.put_cf(self.cf(CF_META), &meta_key(&id), &info.encode());
+        batch.put_cf(self.cf(CF_META), META_BASE, id.as_bytes());
+        self.db.write(batch).map_err(db_err)?;
+        self.db.flush().map_err(db_err)?;
         versions.map.insert(id, info);
         versions.base = Some(id);
         Ok(root)
@@ -325,7 +329,7 @@ impl SnapshotStore {
         let current = self.versions.read().clone();
         let parent_info = current.map[parent];
         let vid = current.map.values().map(|v| v.vid).max().unwrap_or(0) + 1;
-        let batch = WriteBatch::new();
+        let mut batch = WriteBatch::default();
         let (base, layer) = (self.cf(CF_BASE), self.cf(CF_LAYER));
         let mut bytes = 0u64;
         let mut deleted = 0u64;
@@ -339,24 +343,27 @@ impl SnapshotStore {
                 #[cfg(test)]
                 assert_eq!(
                     old,
-                    self.db.get_cf(base, pos)?.map(|r| r.to_vec()),
+                    self.db
+                        .get_pinned_cf(base, pos)
+                        .map_err(db_err)?
+                        .map(|r| r.to_vec()),
                     "the merge read every row it overwrites"
                 );
                 batch.put_cf(
                     layer,
                     &layer_key(parent_info.vid, pos),
                     &layer_value(old.as_deref()),
-                )?;
+                );
                 match row {
-                    Some(r) => batch.put_cf(base, pos, r)?,
-                    None => batch.delete_cf(base, pos)?,
+                    Some(r) => batch.put_cf(base, pos, r),
+                    None => batch.delete_cf(base, pos),
                 }
             } else {
                 batch.put_cf(
                     layer,
                     &layer_key(vid, pos),
                     &layer_value(row.as_deref()),
-                )?;
+                );
             }
         }
         let undo = t.elapsed();
@@ -373,10 +380,10 @@ impl SnapshotStore {
             next.map.get_mut(parent).unwrap().link = Some(id);
             next.base = Some(id);
         }
-        self.stage_versions(&batch, &next, &[*parent, id], &[])?;
+        self.stage_versions(&mut batch, &next, &[*parent, id], &[])?;
         {
             let mut versions = self.versions.write();
-            self.db.write(&batch)?;
+            self.db.write(batch).map_err(db_err)?;
             *versions = next;
         }
         Ok(MergeReport {
@@ -407,7 +414,7 @@ impl SnapshotStore {
             .map(|(k, _)| *k)
             .collect();
         children.sort();
-        let batch = WriteBatch::new();
+        let mut batch = WriteBatch::default();
         let (base, layer) = (self.cf(CF_BASE), self.cf(CF_LAYER));
         let mut changed = children.clone();
         match v.link {
@@ -419,15 +426,20 @@ impl SnapshotStore {
                     let cvid = next.map[c].vid;
                     for (pos, entry) in &own {
                         let k = layer_key(cvid, pos);
-                        if self.db.get_cf(layer, &k)?.is_none() {
-                            batch.put_cf(layer, &k, entry)?;
+                        if self
+                            .db
+                            .get_pinned_cf(layer, &k)
+                            .map_err(db_err)?
+                            .is_none()
+                        {
+                            batch.put_cf(layer, &k, entry);
                         }
                     }
                     next.map.get_mut(c).unwrap().link = Some(link);
                 }
             }
             None if children.is_empty() => {
-                batch.delete_range_cf(base, &[], &[0xff])?;
+                batch.delete_range_cf(base, &[][..], &[0xffu8][..]);
                 next.base = None;
             }
             None => {
@@ -440,28 +452,36 @@ impl SnapshotStore {
                     let cvid = next.map[c].vid;
                     for (pos, _) in &heir_entries {
                         let k = layer_key(cvid, pos);
-                        if self.db.get_cf(layer, &k)?.is_none() {
-                            let old = self.db.get_cf(base, pos)?;
+                        if self
+                            .db
+                            .get_pinned_cf(layer, &k)
+                            .map_err(db_err)?
+                            .is_none()
+                        {
+                            let old = self
+                                .db
+                                .get_pinned_cf(base, pos)
+                                .map_err(db_err)?;
                             batch.put_cf(
                                 layer,
                                 &k,
                                 &layer_value(old.as_deref()),
-                            )?;
+                            );
                         }
                     }
                     next.map.get_mut(c).unwrap().link = Some(heir);
                 }
                 for (pos, entry) in &heir_entries {
                     match entry[0] {
-                        0 => batch.delete_cf(base, pos)?,
-                        _ => batch.put_cf(base, pos, &entry[1..])?,
+                        0 => batch.delete_cf(base, pos),
+                        _ => batch.put_cf(base, pos, &entry[1..]),
                     }
                 }
                 batch.delete_range_cf(
                     layer,
                     &heir_vid.to_be_bytes(),
                     &(heir_vid + 1).to_be_bytes(),
-                )?;
+                );
                 next.map.get_mut(&heir).unwrap().link = None;
                 next.base = Some(heir);
             }
@@ -470,12 +490,12 @@ impl SnapshotStore {
             layer,
             &v.vid.to_be_bytes(),
             &(v.vid + 1).to_be_bytes(),
-        )?;
+        );
         next.map.remove(id);
         changed.retain(|c| c != id);
-        self.stage_versions(&batch, &next, &changed, &[*id])?;
+        self.stage_versions(&mut batch, &next, &changed, &[*id])?;
         let mut versions = self.versions.write();
-        self.db.write(&batch)?;
+        self.db.write(batch).map_err(db_err)?;
         *versions = next;
         Ok(())
     }
@@ -484,31 +504,33 @@ impl SnapshotStore {
     fn layer_entries(&self, vid: u32) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         let prefix = vid.to_be_bytes();
-        let mut it = self.db.iter_cf(self.cf(CF_LAYER));
-        it.seek(SeekKey::Key(&prefix))?;
-        while it.valid()? && it.key().starts_with(&prefix) {
-            out.push((it.key()[4..].to_vec(), it.value().to_vec()));
-            it.next()?;
+        let mode = IteratorMode::From(&prefix, Direction::Forward);
+        for item in self.db.iterator_cf(self.cf(CF_LAYER), mode) {
+            let (k, v) = item.map_err(db_err)?;
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            out.push((k[4..].to_vec(), v.to_vec()));
         }
         Ok(out)
     }
 
     fn stage_versions(
-        &self, batch: &WriteBatch, next: &Versions, changed: &[H256],
+        &self, batch: &mut WriteBatch, next: &Versions, changed: &[H256],
         removed: &[H256],
     ) -> Result<()> {
         let meta = self.cf(CF_META);
         for id in changed {
             if let Some(info) = next.map.get(id) {
-                batch.put_cf(meta, &meta_key(id), &info.encode())?;
+                batch.put_cf(meta, &meta_key(id), &info.encode());
             }
         }
         for id in removed {
-            batch.delete_cf(meta, &meta_key(id))?;
+            batch.delete_cf(meta, &meta_key(id));
         }
         match &next.base {
-            Some(b) => batch.put_cf(meta, META_BASE, b.as_bytes())?,
-            None => batch.delete_cf(meta, META_BASE)?,
+            Some(b) => batch.put_cf(meta, META_BASE, b.as_bytes()),
+            None => batch.delete_cf(meta, META_BASE),
         }
         Ok(())
     }
@@ -516,14 +538,21 @@ impl SnapshotStore {
     /// Flush memtables and compact everything, for measuring disk use.
     pub fn compact(&self) -> Result<()> {
         for name in [CF_BASE, CF_LAYER] {
-            self.db.flush_cf(self.cf(name), true)?;
-            self.db.compact_range_cf(self.cf(name), None, None);
+            self.db.flush_cf(self.cf(name)).map_err(db_err)?;
+            self.db.compact_range_cf(
+                self.cf(name),
+                None::<&[u8]>,
+                None::<&[u8]>,
+            );
         }
         Ok(())
     }
 
     pub fn property(&self, cf: &str, name: &str) -> Option<u64> {
-        self.db.get_property_int_cf(self.cf(cf), name)
+        self.db
+            .property_int_value_cf(self.cf(cf), name)
+            .ok()
+            .flatten()
     }
 }
 
@@ -582,7 +611,7 @@ impl BulkWriter<'_> {
     const BATCH_ROWS: u64 = 1 << 16;
 
     pub fn put(&mut self, pos: &[u8], row: Vec<u8>) -> Result<()> {
-        self.batch.put_cf(self.store.cf(CF_BASE), pos, &row)?;
+        self.batch.put_cf(self.store.cf(CF_BASE), pos, &row);
         self.rows += 1;
         if self.rows % Self::BATCH_ROWS == 0 {
             self.flush()?;
@@ -594,10 +623,10 @@ impl BulkWriter<'_> {
 
     pub fn flush(&mut self) -> Result<()> {
         if !self.batch.is_empty() {
-            let mut opts = WriteOptions::new();
+            let mut opts = WriteOptions::default();
             opts.disable_wal(true);
-            self.store.db.write_opt(&self.batch, &opts)?;
-            self.batch.clear();
+            let batch = std::mem::take(&mut self.batch);
+            self.store.db.write_opt(batch, &opts).map_err(db_err)?;
         }
         Ok(())
     }
