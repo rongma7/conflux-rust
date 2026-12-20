@@ -2,24 +2,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-/// What `slice_snapshot_for_manifest` gives back to the snapshot sync
-/// adapter: the chunk boundaries, one proof per boundary, the snapshot's
-/// merkle root, and whether the cut stopped at `max_chunks`.
-pub struct SnapshotManifestSlice {
-    pub merkle_root: MerkleHash,
-    pub chunk_boundaries: Vec<Vec<u8>>,
-    pub chunk_boundary_proofs: Vec<TrieProof>,
-    pub has_next: bool,
-}
-
-/// What `load_snapshot_kv_range` gives back to the snapshot sync adapter:
-/// one chunk's key value entries, plus whether the read stopped early on the
-/// size limit.
-pub struct SnapshotKvChunk {
-    pub keys: Vec<Vec<u8>>,
-    pub values: Vec<Box<[u8]>>,
-    pub exceeded_max_rlp_size: bool,
-}
+pub use crate::node_storage::{SnapshotKvChunk, SnapshotManifestSlice};
 
 /// The in mem snapshot_info map and the on disk snapshot_info_db is always in
 /// sync.
@@ -2168,7 +2151,7 @@ use crate::{
             node_ref_map::DeltaMptId,
         },
         errors::*,
-        merkle_patricia_trie::{mpt_cursor::rlp_key_value_len, TrieProof},
+        merkle_patricia_trie::mpt_cursor::rlp_key_value_len,
         snapshot_sync::MptSlicer,
         state_index_db::{StateIndexDb, StateIndexEntry},
         state_manager::{DeltaDbManager, SnapshotDb, SnapshotDbManager},

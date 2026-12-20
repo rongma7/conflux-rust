@@ -1466,3 +1466,236 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+
+impl ProvableState for State {
+    fn state_root(&self) -> Result<StateRoot> {
+        Ok(self.get_state_root()?.state_root)
+    }
+
+    fn get_with_proof(
+        &self, key: StorageKeyWithSpace,
+    ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        State::get_with_proof(self, key)
+    }
+
+    fn get_storage_root(
+        &self, address: &AddressWithSpace,
+    ) -> Result<StorageRoot> {
+        State::get_storage_root(self, address)
+    }
+
+    fn get_storage_root_with_proof(
+        &self, address: &AddressWithSpace,
+    ) -> Result<(StorageRoot, StorageRootProof)> {
+        State::get_storage_root_with_proof(self, address)
+    }
+}
+
+impl ExportableState for StateExport {
+    fn read_all_with_callback(
+        &mut self, prefix: StorageKeyWithSpace,
+        callback: &mut dyn FnMut(MptKeyValue), only_account_key: bool,
+    ) -> Result<()> {
+        StateExport::read_all_with_callback(
+            self,
+            prefix,
+            callback,
+            only_account_key,
+        )
+    }
+}
+
+impl SnapshotRestore for FullSyncVerifier<SnapshotDbManagerSqlite> {
+    fn restore_chunk(
+        &mut self, upper_bound_excl: &Option<Vec<u8>>, keys: &Vec<Vec<u8>>,
+        values: Vec<Vec<u8>>,
+    ) -> Result<bool> {
+        FullSyncVerifier::restore_chunk(self, upper_bound_excl, keys, values)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> { self }
+}
+
+impl NodeStorage for StateManager {
+    fn state_root(
+        self: Arc<Self>, epoch: &EpochId,
+    ) -> Result<Option<StateRoot>> {
+        match self.open_layered_state(
+            epoch,
+            OpenOptions::new(),
+            /* open_mpt_snapshot = */ false,
+        )? {
+            None => Ok(None),
+            Some(state) => Ok(Some(state.get_state_root()?.state_root)),
+        }
+    }
+
+    fn open_provable(
+        self: Arc<Self>, epoch: &EpochId,
+    ) -> Result<Option<Box<dyn ProvableState>>> {
+        Ok(self
+            .open_layered_state(
+                epoch,
+                OpenOptions::new().with_try_open(true),
+                /* open_mpt_snapshot = */ true,
+            )?
+            .map(|s| Box::new(s) as Box<dyn ProvableState>))
+    }
+
+    fn open_exportable(
+        self: Arc<Self>, epoch: &EpochId, space: Option<Space>,
+    ) -> Result<Option<Box<dyn ExportableState>>> {
+        Ok(self
+            .open_state_for_export(
+                epoch,
+                OpenOptions::new().with_try_open(true).with_space(space),
+            )?
+            .map(|s| Box::new(s) as Box<dyn ExportableState>))
+    }
+
+    fn snapshot_height(&self, snapshot_epoch_id: &EpochId) -> Option<u64> {
+        self.storage_manager
+            .get_snapshot_info_at_epoch(snapshot_epoch_id)
+            .map(|info| info.height)
+    }
+
+    fn slice_snapshot_for_manifest(
+        &self, snapshot_epoch_id: &EpochId, start_key: Option<&[u8]>,
+        chunk_size: u64, max_chunks: usize,
+    ) -> Result<Option<SnapshotManifestSlice>> {
+        self.storage_manager.slice_snapshot_for_manifest(
+            snapshot_epoch_id,
+            start_key,
+            chunk_size,
+            max_chunks,
+        )
+    }
+
+    fn load_snapshot_kv_range(
+        &self, snapshot_epoch_id: &EpochId, lower_bound_incl: &[u8],
+        upper_bound_excl: Option<&[u8]>, max_rlp_size: u64,
+    ) -> Result<Option<SnapshotKvChunk>> {
+        self.storage_manager.load_snapshot_kv_range(
+            snapshot_epoch_id,
+            lower_bound_incl,
+            upper_bound_excl,
+            max_rlp_size,
+        )
+    }
+
+    fn begin_snapshot_restore(
+        &self, snapshot: &SnapshotInfo, chunk_boundaries: Vec<Vec<u8>>,
+        chunk_boundary_proofs: Vec<TrieProof>,
+    ) -> Result<Box<dyn SnapshotRestore>> {
+        Ok(Box::new(FullSyncVerifier::new(
+            chunk_boundaries.len() + 1,
+            chunk_boundaries,
+            chunk_boundary_proofs,
+            snapshot.merkle_root,
+            self.storage_manager.get_snapshot_db_manager(),
+            snapshot.get_snapshot_epoch_id(),
+            snapshot.height,
+        )?))
+    }
+
+    fn finish_snapshot_restore(
+        self: Arc<Self>, restore: Box<dyn SnapshotRestore>,
+        snapshot: SnapshotInfo, parent: Option<SnapshotInfo>,
+        synced_state_root: StateRoot,
+    ) -> Result<()> {
+        // Release the temporary snapshot db so that it can be renamed on
+        // Windows.
+        drop(restore);
+        let storage_manager = &self.storage_manager;
+        let snapshot_epoch_id = *snapshot.get_snapshot_epoch_id();
+
+        let parent_snapshot = match parent {
+            None => None,
+            Some(parent) => {
+                let parent_epoch_id = parent.get_snapshot_epoch_id();
+                match storage_manager
+                    .get_snapshot_info_at_epoch(parent_epoch_id)
+                {
+                    Some(in_db) => {
+                        if parent.merkle_root != in_db.merkle_root
+                            || parent.get_snapshot_epoch_id()
+                                != in_db.get_snapshot_epoch_id()
+                        {
+                            debug!("destroy snapshot {:?}", parent_epoch_id);
+                            storage_manager
+                                .destroy_snapshot(parent_epoch_id)?;
+                            Some(parent)
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(parent),
+                }
+            }
+        };
+
+        let mut snapshot_info_map_locked = storage_manager
+            .finalize_full_sync_snapshot(
+                &snapshot_epoch_id,
+                &snapshot.merkle_root,
+            )?;
+
+        if let Some(parent_snapshot) = parent_snapshot {
+            storage_manager.register_new_snapshot(
+                parent_snapshot,
+                &mut snapshot_info_map_locked,
+            )?;
+        }
+
+        let snapshot_height = snapshot.height;
+        storage_manager.register_new_snapshot(
+            snapshot.clone(),
+            &mut snapshot_info_map_locked,
+        )?;
+
+        // Must come after register_new_snapshot: the index entry refers to
+        // the snapshot just registered. This is the only index write a synced
+        // epoch gets, since State::commit never runs for one.
+        storage_manager.register_synced_snapshot_state(
+            &snapshot_epoch_id,
+            &snapshot,
+            &synced_state_root,
+        )?;
+
+        // Tell the storage engine that its startup self check, which ran
+        // before this sync, no longer describes the disk.
+        storage_manager.note_synced_snapshot(snapshot_height);
+
+        debug!("Completed snapshot restoration.");
+        Ok(())
+    }
+
+    fn full_state_start_height(&self) -> Option<u64> {
+        self.config().full_state_start_height()
+    }
+
+    fn full_state_space(&self) -> Option<Space> {
+        self.config().single_mpt_space
+    }
+
+    fn notify_genesis_hash(&self, genesis_hash: EpochId) {
+        StateManager::notify_genesis_hash(self, genesis_hash)
+    }
+
+    fn log_usage(&self) { StateManager::log_usage(self) }
+
+    fn heap_size(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.size_of(ops)
+    }
+}
+
+use crate::{
+    node_storage::{
+        ExportableState, NodeStorage, ProvableState, SnapshotKvChunk,
+        SnapshotManifestSlice, SnapshotRestore,
+    },
+    FullSyncVerifier, MptKeyValue, StateProof, StorageRootProof, TrieProof,
+};
+use cfx_types::{AddressWithSpace, Space};
+use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use primitives::{StorageKeyWithSpace, StorageRoot};

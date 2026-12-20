@@ -16,6 +16,7 @@ extern crate log;
 pub mod utils;
 
 pub(crate) use cfx_state_trie::delta_key as delta_mpt_key;
+mod node_storage;
 pub(self) mod snapshot_manager;
 mod state;
 mod state_manager;
@@ -213,6 +214,11 @@ pub use self::{
         StorageEngine, StorageVersion,
     },
 };
+// What the node asks of an engine beyond execution:
+pub use self::node_storage::{
+    ExportableState, NodeStorage, ProvableState, SnapshotKvChunk,
+    SnapshotManifestSlice, SnapshotRestore,
+};
 // Construction configuration:
 pub use self::impls::defaults;
 
@@ -229,7 +235,8 @@ pub use self::impls::merkle_patricia_trie::simple_mpt::*;
 // The concrete engine type and the entry points its adapter modules use.
 pub use self::{
     impls::{
-        delta_mpt::DeltaMptIterator, snapshot_sync::FullSyncVerifier,
+        delta_mpt::DeltaMptIterator,
+        snapshot_sync::{FullSyncVerifier, SnapshotChunkVerifier},
         state_export::StateExport,
         storage_db::snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
     },
