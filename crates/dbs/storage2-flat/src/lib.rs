@@ -7,6 +7,7 @@
 //! and the confirmed chain is the history.
 
 use std::{
+    collections::VecDeque,
     ops::Deref,
     path::Path,
     sync::{
@@ -18,8 +19,9 @@ use std::{
 use cfx_storage2::{
     backends::impls::kvdb_rocksdb::WrappedRocksDb,
     flat::{
-        AfterConfirm, FlatError, FlatHistoricalTable, FlatImport,
-        FlatPendingTable, FlatStorage, HistoryReclaim, PendingCleanup,
+        AfterConfirm, FlatError, FlatHistoricalTable, FlatHistory, FlatImport,
+        FlatPendingTable, FlatStorage, HistoryPin, HistoryReclaim,
+        PendingCleanup, PrefixIter,
     },
     PendingError, StorageError,
 };
@@ -69,6 +71,89 @@ pub enum CommitOutcome {
 
 /// The flat store, shared behind a lock: writes take it exclusively, reads
 /// shared. The slow parts of a confirmation run without it.
+/// See [`FlatStore::range_iter`].
+pub struct RangeIter {
+    from: Box<[u8]>,
+    to: Option<Box<[u8]>>,
+    source: RangeSource,
+    /// Read from a pending commit and not handed out yet.
+    buffer: VecDeque<(Box<[u8]>, Box<[u8]>)>,
+}
+
+enum RangeSource {
+    History {
+        history: FlatHistory<WrappedRocksDb<FlatHistoricalTable>>,
+        commit: H256,
+        /// Where the next batch starts; `None` when done.
+        next: Option<Box<[u8]>>,
+        _pin: HistoryPin,
+    },
+    Pending(PrefixIter<WrappedRocksDb<FlatHistoricalTable>>),
+    Done,
+}
+
+impl RangeIter {
+    fn take_buffered(
+        &mut self, limit: usize,
+    ) -> Result<Option<Vec<(Box<[u8]>, Box<[u8]>)>>> {
+        let n = limit.min(self.buffer.len());
+        Ok(Some(self.buffer.drain(..n).collect())
+            .filter(|b: &Vec<_>| !b.is_empty()))
+    }
+
+    /// Up to `limit` keys (at least one) with their values; `None` when the
+    /// iteration is done.
+    pub fn next_batch(
+        &mut self, limit: usize,
+    ) -> Result<Option<Vec<(Box<[u8]>, Box<[u8]>)>>> {
+        let limit = limit.max(1);
+        match &mut self.source {
+            RangeSource::Done => self.take_buffered(limit),
+            RangeSource::History {
+                history,
+                commit,
+                next,
+                ..
+            } => {
+                let Some(from) = next.take() else {
+                    return Ok(None);
+                };
+                let batch = history
+                    .export(commit, &from, self.to.as_deref(), limit)
+                    .map_err(backend_err)?;
+                *next = batch.next;
+                Ok(Some(batch.items).filter(|items| !items.is_empty()))
+            }
+            RangeSource::Pending(iter) => {
+                while self.buffer.len() < limit {
+                    let Some(batch) =
+                        iter.next_batch(PREFIX_BATCH).map_err(backend_err)?
+                    else {
+                        self.source = RangeSource::Done;
+                        break;
+                    };
+                    let mut ended = false;
+                    for (k, v) in batch {
+                        if *k < *self.from {
+                            continue;
+                        }
+                        if self.to.as_deref().map_or(false, |to| *k >= *to) {
+                            ended = true;
+                            break;
+                        }
+                        self.buffer.push_back((k, v));
+                    }
+                    if ended {
+                        self.source = RangeSource::Done;
+                        break;
+                    }
+                }
+                self.take_buffered(limit)
+            }
+        }
+    }
+}
+
 pub struct FlatStore {
     storage: RwLock<Storage>,
     /// Serializes the confirmations, and the background work they leave.
@@ -374,62 +459,66 @@ impl FlatStore {
     }
 
     /// The first `limit` keys in `[from, to)` (`to = None`: no upper end)
-    /// in the state of `commit`, with their values, in key order.
-    ///
-    /// A historical commit is read with one seek of the history. A pending
-    /// commit is read by iterating the keys under the longest prefix that
-    /// `from` and `to` share, from the first one, so it costs more the more
-    /// keys come before `from` under that prefix.
+    /// in the state of `commit`, with their values, in key order. See
+    /// [`FlatStore::range_iter`] for the cost.
     pub fn range(
         &self, commit: &CommitId, from: &[u8], to: Option<&[u8]>, limit: usize,
     ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>> {
-        let (history, iter) = {
-            let storage = self.read_storage();
-            let reader = storage.as_reader().map_err(backend_err)?;
-            let height =
-                reader.commit_height(&to_s2(commit)).map_err(backend_err)?;
-            match height {
-                Some(h) if h < storage.height_of_pending_root() => {
-                    (Some(storage.history()), None)
+        Ok(self
+            .range_iter(commit, from, to)?
+            .next_batch(limit)?
+            .unwrap_or_default())
+    }
+
+    /// An iteration over `[from, to)` (`to = None`: no upper end) in the
+    /// state of `commit`, in key order, in batches; it holds no lock of the
+    /// store between them.
+    ///
+    /// A historical commit is pinned for the iteration and each batch is
+    /// one seek of the history. A pending commit is read by iterating the
+    /// keys under the longest prefix that `from` and `to` share, from the
+    /// first one: the keys before `from` under that prefix are passed over
+    /// once, at the first batch.
+    pub fn range_iter(
+        &self, commit: &CommitId, from: &[u8], to: Option<&[u8]>,
+    ) -> Result<RangeIter> {
+        let storage = self.read_storage();
+        let reader = storage.as_reader().map_err(backend_err)?;
+        let height =
+            reader.commit_height(&to_s2(commit)).map_err(backend_err)?;
+        let source = match height {
+            Some(h) if h < storage.height_of_pending_root() => {
+                let history = storage.history();
+                let pin = history.pin(&to_s2(commit)).map_err(backend_err)?;
+                RangeSource::History {
+                    history,
+                    commit: to_s2(commit),
+                    next: Some(Box::from(from)),
+                    _pin: pin,
                 }
-                _ => {
-                    let shared = match to {
-                        None => 0,
-                        Some(to) => from
-                            .iter()
-                            .zip(to.iter())
-                            .take_while(|(a, b)| a == b)
-                            .count(),
-                    };
-                    let iter = storage
+            }
+            _ => {
+                let shared = match to {
+                    None => 0,
+                    Some(to) => from
+                        .iter()
+                        .zip(to.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                };
+                RangeSource::Pending(
+                    storage
                         .iter_prefix(&to_s2(commit), &from[..shared])
-                        .map_err(backend_err)?;
-                    (None, Some(iter))
-                }
+                        .map_err(backend_err)?,
+                )
             }
         };
-        if let Some(history) = history {
-            let batch = history
-                .export(&to_s2(commit), from, to, limit)
-                .map_err(backend_err)?;
-            return Ok(batch.items);
-        }
-        let mut out = Vec::new();
-        let mut iter = iter.unwrap();
-        while let Some(batch) =
-            iter.next_batch(PREFIX_BATCH).map_err(backend_err)?
-        {
-            for (k, v) in batch {
-                if &*k < from {
-                    continue;
-                }
-                if to.map_or(false, |to| &*k >= to) || out.len() >= limit {
-                    return Ok(out);
-                }
-                out.push((k, v));
-            }
-        }
-        Ok(out)
+        Ok(RangeIter {
+            from: Box::from(from),
+            to: to.map(Box::from),
+            source,
+            buffer: VecDeque::new(),
+        })
     }
 
     /// The latest historical commit and its height, if any.

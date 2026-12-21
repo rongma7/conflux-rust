@@ -62,30 +62,21 @@ fn rlp_key_value_len(key_len: usize, value_len: usize) -> u64 {
 }
 
 /// Every entry in `[from, to)` of the flat store at `commit`, in key order,
-/// handed to `f` until it answers `false`.
+/// handed to `f` until it answers `false`. One iteration for the whole
+/// range, so a pending commit passes over the keys before `from` once.
 fn scan(
     flat: &FlatStore, commit: &EpochId, from: &[u8], to: Option<&[u8]>,
     mut f: impl FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<()> {
-    let mut start = from.to_vec();
-    loop {
-        let batch = flat
-            .range(&commit.0, &start, to, SCAN_BATCH)
-            .map_err(flat_err)?;
-        let full = batch.len() == SCAN_BATCH;
+    let mut iter = flat.range_iter(&commit.0, from, to).map_err(flat_err)?;
+    while let Some(batch) = iter.next_batch(SCAN_BATCH).map_err(flat_err)? {
         for (k, v) in &batch {
             if !f(k, v)? {
                 return Ok(());
             }
         }
-        match batch.last() {
-            Some((k, _)) if full => {
-                start = k.to_vec();
-                start.push(0);
-            }
-            _ => return Ok(()),
-        }
     }
+    Ok(())
 }
 
 /// The smallest key above every key starting with `prefix`; `None` when

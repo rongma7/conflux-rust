@@ -422,3 +422,79 @@ fn first_in_range_matches_a_scan() {
         }
     }
 }
+
+/// `range_iter` read to its end, in batches of several sizes, against a
+/// scan of the whole state, on historical and pending commits.
+#[test]
+fn range_iter_matches_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlatStore::open(dir.path()).unwrap();
+    let k = |i: u32| -> Box<[u8]> {
+        let b = i.wrapping_mul(2654435761u32).to_be_bytes();
+        Box::from(&b[..2 + (i % 3) as usize])
+    };
+    let mut parent = None;
+    for c in 1..=6u8 {
+        let mut changes = vec![];
+        for i in 0..3000u32 {
+            if (i + c as u32) % 5 == 0 {
+                changes.push((k(i), None));
+            } else if (i * c as u32) % 3 == 0 {
+                changes.push((k(i), Some(Box::from([c, i as u8]))));
+            }
+        }
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        changes.dedup_by(|a, b| a.0 == b.0);
+        store.commit(parent, id(c), changes).unwrap();
+        parent = Some(id(c));
+    }
+    store.confirm(3, &id(6)).unwrap();
+    let (mut historical, mut pending) = (0, 0);
+    for c in 1..=6u8 {
+        if !store.is_readable(&id(c)).unwrap() {
+            continue;
+        }
+        match c {
+            1..=2 => historical += 1,
+            _ => pending += 1,
+        }
+        let all = store.iter_prefix(&id(c), &[]).unwrap();
+        assert!(all.len() > 500, "{} keys", all.len());
+        for (from, to) in [
+            (vec![], None),
+            (vec![0x30], None),
+            (vec![0x30, 0x41], Some(vec![0x90])),
+            (vec![0x30, 0x41], Some(vec![0x30, 0x80])),
+            (vec![0xff], None),
+        ] {
+            let expect: Vec<(Box<[u8]>, Box<[u8]>)> = all
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_slice() >= from.as_slice()
+                        && to.as_ref().map_or(true, |to| key < to)
+                })
+                .map(|(key, v)| (key.clone().into_boxed_slice(), v.clone()))
+                .collect();
+            for limit in [1, 7, 4096, 100_000] {
+                let mut iter =
+                    store.range_iter(&id(c), &from, to.as_deref()).unwrap();
+                let mut got = vec![];
+                while let Some(batch) = iter.next_batch(limit).unwrap() {
+                    assert!(!batch.is_empty() && batch.len() <= limit);
+                    got.extend(batch);
+                }
+                assert!(
+                    got == expect,
+                    "commit {} from {:?} to {:?} limit {}: {} keys, {} expected",
+                    c,
+                    from,
+                    to,
+                    limit,
+                    got.len(),
+                    expect.len()
+                );
+            }
+        }
+    }
+    assert!(historical > 0 && pending > 0, "{} {}", historical, pending);
+}
