@@ -32,9 +32,9 @@
 //! jeprof). `LB_SNAPSHOT_CACHE_MB` sets the block cache of the snapshot
 //! node table (default the engine's, 256); `LB_FLAT_MEMORY` and
 //! `LB_FLAT_CONFIRM_CHANGES` the flat store's memory budget and confirmation
-//! batches (see below). Every 1000 epochs the progress line
-//! also gives what the engine reports of its own memory (`heap_size`: the delta
-//! tries and records).
+//! batches (see below). With `LB_ENGINE_HEAP=1`, every 1000 epochs the
+//! progress line also gives what the engine reports of its own memory
+//! (`heap_size`: the delta tries and records).
 
 use cfx_state_engine::{
     EngineConfig, FlatMemory, RocksDbMemory, StateEngine, SyncSnapshots,
