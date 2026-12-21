@@ -5,7 +5,6 @@
 use super::OverlayAccount;
 use cfx_parameters::staking::*;
 use cfx_statedb::StateDb;
-use cfx_storage::tests::new_state_manager_for_unit_test;
 use cfx_types::{address_util::AddressUtil, Address, AddressSpaceUtil, U256};
 use keccak_hash::KECCAK_EMPTY;
 use primitives::{
@@ -190,9 +189,7 @@ fn test_overlay_account_create() {
 
 #[test]
 fn test_deposit_and_withdraw() {
-    let storage_manager = new_state_manager_for_unit_test();
-    let db = StateDb::new_for_genesis((*storage_manager).clone())
-        .expect("the empty base is always open");
+    let db = StateDb::new_for_unit_test();
     let mut address = Address::random();
     address.set_user_account_type_bits();
     let address_with_space = address.with_native_space();
@@ -493,9 +490,7 @@ fn check_ordered_feature(vote_stake_list: &VoteStakeList) {
 }
 
 fn init_test_account() -> OverlayAccount {
-    let storage_manager = new_state_manager_for_unit_test();
-    let db = StateDb::new_for_genesis((*storage_manager).clone())
-        .expect("the empty base is always open");
+    let db = StateDb::new_for_unit_test();
     let mut address = Address::random();
     address.set_user_account_type_bits();
     let address_with_space = address.with_native_space();

@@ -21,10 +21,7 @@ use cfx_parameters::{
 use cfx_rpc_cfx_types::{
     address::USE_SIMPLE_RPC_ADDRESS, apis::ApiSet, RpcImplConfiguration,
 };
-use cfx_storage::{
-    defaults::DEFAULT_DEBUG_SNAPSHOT_CHECKER_THREADS, storage_dir,
-    ConsensusParam, ProvideExtraSnapshotSyncConfig, StorageConfiguration,
-};
+use cfx_state_engine::{EngineConfig, SyncSnapshots};
 use cfx_types::{
     parse_hex_string, Address, AllChainID, Space, SpaceMap, H256, U256,
 };
@@ -338,24 +335,14 @@ build_config! {
         (checkpoint_gc_time_in_era_count, (f64), 0.5)
         // The conflux data dir, if unspecified, is the workdir where conflux is started.
         (conflux_data_dir, (String), "./blockchain_data".to_string())
+        // On an archive node: serve the whole state of every confirmed epoch,
+        // of the space `single_mpt_space` if set (the name is that of the
+        // single MPT, the former engine's copy of the state for this).
         (enable_single_mpt_storage, (bool), false)
-        // The state storage engine: "mpt", the layered MPT engine, or
-        // "flat", the engine on a multi-version flat store.
-        (state_engine, (String), "mpt".to_string())
         (ledger_cache_size, (usize), DEFAULT_LEDGER_CACHE_SIZE)
         (invalid_block_hash_cache_size_in_count, (usize), DEFAULT_INVALID_BLOCK_HASH_CACHE_SIZE_IN_COUNT)
         (rocksdb_cache_size, (Option<usize>), Some(128))
         (rocksdb_compaction_profile, (Option<String>), None)
-        (storage_delta_mpts_cache_recent_lfu_factor, (f64), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_RECENT_LFU_FACTOR)
-        (storage_delta_mpts_cache_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_SIZE)
-        (storage_delta_mpts_cache_start_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_START_SIZE)
-        (storage_delta_mpts_node_map_vec_size, (u32), cfx_storage::defaults::MAX_CACHED_TRIE_NODES_R_LFU_COUNTER)
-        (storage_delta_mpts_slab_idle_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_SLAB_IDLE_SIZE)
-        (storage_single_mpt_cache_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_SIZE * 2)
-        (storage_single_mpt_cache_start_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_START_SIZE * 2)
-        (storage_single_mpt_slab_idle_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_SLAB_IDLE_SIZE * 2)
-        (storage_max_open_snapshots, (u16), cfx_storage::defaults::DEFAULT_MAX_OPEN_SNAPSHOTS)
-        (storage_max_open_mpt_count, (u32), cfx_storage::defaults::DEFAULT_MAX_OPEN_MPT)
         (strict_tx_index_gc, (bool), true)
         (sync_state_starting_epoch, (Option<u64>), None)
         (sync_state_epoch_gap, (Option<u64>), None)
@@ -424,19 +411,7 @@ build_config! {
         (keep_snapshot_before_stable_checkpoint, (bool), true)
         (force_recompute_height_during_construct_pivot, (Option<u64>), None)
 
-        // The snapshot database consists of two tables: snapshot_key_value and snapshot_mpt. However, the size of snapshot_mpt is significantly larger than that of snapshot_key_value.
-        // When the configuration parameter use_isolated_db_for_mpt_table is set to true, the snapshot_mpt table will be located in a separate database.
-        (use_isolated_db_for_mpt_table, (bool), false)
-        // The use_isolated_db_for_mpt_table_height parameter is utilized to determine when to enable the use_isolated_db_for_mpt_table option.
-        //  None: enabled since the next snapshot
-        //  u64: enabled since the specified height
-        (use_isolated_db_for_mpt_table_height, (Option<u64>), None)
-        // Recover the latest MPT snapshot from the era checkpoint
-        (recovery_latest_mpt_snapshot, (bool), false)
         (keep_era_genesis_snapshot, (bool), true)
-
-        // This is designed for fast node catch-up but has not been thoroughly tested. Do not use it in production environments.
-        (backup_mpt_snapshot, (bool), true)
     }
     {
         // Development related section.
@@ -462,6 +437,51 @@ build_config! {
         (public_rpc_apis, (ApiSet), ApiSet::Safe, ApiSet::from_str)
         (public_evm_rpc_apis, (RpcModuleSelection), RpcModuleSelection::Evm, RpcModuleSelection::from_str)
         (single_mpt_space, (Option<Space>), None, Space::from_str)
+    }
+}
+
+/// `provide_more_snapshot_for_sync`: which snapshots below the openable
+/// bound are kept to serve snapshot sync.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ProvideExtraSnapshotSyncConfig {
+    /// Keep the snapshot at the same epoch as the checkpoint.
+    StableCheckpoint,
+    /// Accepted for compatibility; keeps nothing (it never did: the former
+    /// engine waited on a flag nothing set).
+    EpochNearestMultipleOf(u32),
+}
+
+impl ProvideExtraSnapshotSyncConfig {
+    pub fn from_str(config: &str) -> Option<Self> {
+        const MULTIPLE_OF_PREFIX: &'static str = "multiple_of_";
+        if config == "checkpoint" {
+            Some(Self::StableCheckpoint)
+        } else if config.starts_with(MULTIPLE_OF_PREFIX) {
+            let number_str = &config[MULTIPLE_OF_PREFIX.len()..];
+            match number_str.parse::<u32>() {
+                Err(_) => None,
+                Ok(num) => Some(Self::EpochNearestMultipleOf(num)),
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn parse_config_list(
+        config: &str,
+    ) -> std::result::Result<Vec<Self>, String> {
+        let mut list = vec![];
+        for item in config.split(",") {
+            if item.len() > 0 {
+                list.push(Self::from_str(item).ok_or_else(|| {
+                    format!(
+                        "{} is not a valid ProvideExtraSnapshotSyncConfig",
+                        item
+                    )
+                })?);
+            }
+        }
+        Ok(list)
     }
 }
 
@@ -784,107 +804,66 @@ impl Configuration {
         }
     }
 
-    pub fn storage_config(&self, node_type: &NodeType) -> StorageConfiguration {
-        if self.raw_conf.storage_max_open_snapshots < 2 {
-            panic!(
-                "storage_max_open_snapshots is {}; 2 is the minimum, \
-                 because a commit that crosses a snapshot boundary opens a \
-                 second snapshot while still holding the first.",
-                self.raw_conf.storage_max_open_snapshots,
-            );
-        }
+    /// The state engine's configuration. It keeps its data under
+    /// `<conflux_data_dir>/storage_db/state_engine`.
+    pub fn state_engine_config(&self, node_type: &NodeType) -> EngineConfig {
+        let provide = &self.raw_conf.provide_more_snapshot_for_sync;
+        let stable_checkpoint =
+            provide.contains(&ProvideExtraSnapshotSyncConfig::StableCheckpoint);
         if self.raw_conf.keep_snapshot_before_stable_checkpoint
-            && !self
-                .raw_conf
-                .provide_more_snapshot_for_sync
-                .contains(&ProvideExtraSnapshotSyncConfig::StableCheckpoint)
+            && !stable_checkpoint
         {
             panic!(
                 "keep_snapshot_before_stable_checkpoint is true while \
                  provide_more_snapshot_for_sync is {:?}, which omits \
                  checkpoint, so the switch is never read. Add checkpoint, or \
                  set the switch to false.",
-                self.raw_conf.provide_more_snapshot_for_sync,
+                provide,
             );
         }
-        let conflux_data_path = Path::new(&self.raw_conf.conflux_data_dir);
-        StorageConfiguration {
-            additional_maintained_snapshot_count: self
-                .raw_conf
-                .additional_maintained_snapshot_count,
-            consensus_param: ConsensusParam {
-                snapshot_epoch_count: if self.is_test_mode() {
-                    self.raw_conf.dev_snapshot_epoch_count
-                } else {
-                    SNAPSHOT_EPOCHS_CAPACITY
-                },
-                era_epoch_count: self.raw_conf.era_epoch_count,
-            },
-            debug_snapshot_checker_threads:
-                DEFAULT_DEBUG_SNAPSHOT_CHECKER_THREADS,
-            delta_mpts_cache_recent_lfu_factor: self
-                .raw_conf
-                .storage_delta_mpts_cache_recent_lfu_factor,
-            delta_mpts_cache_size: self.raw_conf.storage_delta_mpts_cache_size,
-            delta_mpts_cache_start_size: self
-                .raw_conf
-                .storage_delta_mpts_cache_start_size,
-            delta_mpts_node_map_vec_size: self
-                .raw_conf
-                .storage_delta_mpts_node_map_vec_size,
-            delta_mpts_slab_idle_size: self
-                .raw_conf
-                .storage_delta_mpts_slab_idle_size,
-            single_mpt_cache_start_size: self
-                .raw_conf
-                .storage_single_mpt_cache_start_size,
-            single_mpt_cache_size: self.raw_conf.storage_single_mpt_cache_size,
-            single_mpt_slab_idle_size: self
-                .raw_conf
-                .storage_single_mpt_slab_idle_size,
-            max_open_snapshots: self.raw_conf.storage_max_open_snapshots,
-            path_delta_mpts_dir: conflux_data_path
-                .join(&*storage_dir::DELTA_MPTS_DIR),
-            path_snapshot_dir: conflux_data_path
-                .join(&*storage_dir::SNAPSHOT_DIR),
-            path_snapshot_info_db: conflux_data_path
-                .join(&*storage_dir::SNAPSHOT_INFO_DB_PATH),
-            path_storage_dir: conflux_data_path
-                .join(&*storage_dir::STORAGE_DIR),
-            provide_more_snapshot_for_sync: self
-                .raw_conf
-                .provide_more_snapshot_for_sync
-                .clone(),
-            max_open_mpt_count: self.raw_conf.storage_max_open_mpt_count,
-            enable_single_mpt_storage: match node_type {
-                NodeType::Archive => self.raw_conf.enable_single_mpt_storage,
-                _ => {
-                    if self.raw_conf.enable_single_mpt_storage {
-                        error!("enable_single_mpt_storage is only supported for Archive nodes!")
-                    }
-                    false
+        let snapshot_epoch_count = if self.is_test_mode() {
+            self.raw_conf.dev_snapshot_epoch_count
+        } else {
+            SNAPSHOT_EPOCHS_CAPACITY
+        };
+        let path = Path::new(&self.raw_conf.conflux_data_dir)
+            .join("storage_db")
+            .join("state_engine");
+        let mut config = EngineConfig::new(path, snapshot_epoch_count);
+        config.additional_maintained_snapshot_count =
+            self.raw_conf.additional_maintained_snapshot_count;
+        config.archive = matches!(node_type, NodeType::Archive);
+        let full_state = match node_type {
+            NodeType::Archive => self.raw_conf.enable_single_mpt_storage,
+            _ => {
+                if self.raw_conf.enable_single_mpt_storage {
+                    error!("enable_single_mpt_storage is only supported for Archive nodes!")
                 }
-            },
-            single_mpt_space: self.raw_conf.single_mpt_space,
-            cip90a: self
-                .raw_conf
-                .cip90_transition_height
-                .unwrap_or(self.raw_conf.hydra_transition_height.unwrap_or(0)),
-            keep_snapshot_before_stable_checkpoint: self
+                false
+            }
+        };
+        if full_state {
+            config.full_state_start_height = Some(
+                if self.raw_conf.single_mpt_space == Some(Space::Ethereum) {
+                    // The eSpace state is only available after cip90 is
+                    // enabled.
+                    self.raw_conf.cip90_transition_height.unwrap_or(
+                        self.raw_conf.hydra_transition_height.unwrap_or(0),
+                    )
+                } else {
+                    0
+                },
+            );
+        }
+        config.full_state_space = self.raw_conf.single_mpt_space;
+        config.sync_snapshots = SyncSnapshots {
+            stable_checkpoint,
+            before_stable_checkpoint: self
                 .raw_conf
                 .keep_snapshot_before_stable_checkpoint,
-            use_isolated_db_for_mpt_table: self
-                .raw_conf
-                .use_isolated_db_for_mpt_table,
-            use_isolated_db_for_mpt_table_height: self
-                .raw_conf
-                .use_isolated_db_for_mpt_table_height,
-            recovery_latest_mpt_snapshot: self
-                .raw_conf
-                .recovery_latest_mpt_snapshot,
-            keep_era_genesis_snapshot: self.raw_conf.keep_era_genesis_snapshot,
-            backup_mpt_snapshot: self.raw_conf.backup_mpt_snapshot,
-        }
+            era_genesis: self.raw_conf.keep_era_genesis_snapshot,
+        };
+        config
     }
 
     pub fn protocol_config(&self) -> ProtocolConfiguration {

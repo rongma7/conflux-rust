@@ -25,15 +25,13 @@ use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };
 use cfx_rpc_cfx_types::apis::ApiSet;
-use cfx_state_engine::{EngineConfig, StateEngine, SyncSnapshots};
-use cfx_storage::{
-    NodeStorage, ProvideExtraSnapshotSyncConfig, StorageEngine, StorageManager,
-};
+use cfx_state_engine::StateEngine;
+use cfx_storage::{NodeStorage, StorageEngine};
 use cfx_tasks::TaskManager;
 use cfx_types::{address_util::AddressUtil, Address, Space, U256};
 pub use cfxcore::pos::pos::PosDropHandle;
 use cfxcore::{
-    block_data_manager::{db_manager::DBManager, BlockDataManager},
+    block_data_manager::BlockDataManager,
     consensus::{
         pivot_hint::PivotHint,
         pos_handler::{PosConfiguration, PosVerifier},
@@ -241,75 +239,11 @@ pub fn initialize_common_modules(
     let pow = Arc::new(PowComputer::new(pow_config.use_octopus()));
 
     let secret_store = Arc::new(SecretStore::new());
-    let storage_config = conf.storage_config(&node_type);
-    let snapshot_epoch_count =
-        storage_config.consensus_param.snapshot_epoch_count;
-    let storage_manager: Arc<dyn NodeStorage> = match conf
-        .raw_conf
-        .state_engine
-        .as_str()
-    {
-        "mpt" => {
-            let concrete_storage_manager = Arc::new(
-                StorageManager::new(storage_config)
-                    .expect("Failed to initialize storage."),
-            );
-
-            // Rebuild the storage engine's state index once, on the first boot
-            // of a binary which has that index. The state roots
-            // live in the ledger db, which is consensus schema, so
-            // the lookup is passed in from here. Must run before
-            // the genesis commit, which is the first index write.
-            if concrete_storage_manager
-                .needs_state_index_migration()
-                .map_err(|e| format!("Failed to read the state index: {}", e))?
-            {
-                let commitment_rows = DBManager::new(
-                    ledger_db.clone(),
-                    pow.clone(),
-                    conf.data_mananger_config().db_type,
-                );
-                concrete_storage_manager
-                    .migrate_state_index(&|epoch_id| {
-                        commitment_rows
-                            .epoch_execution_commitment_from_db(epoch_id)
-                            .map(|commitment| {
-                                commitment.state_root_with_aux_info.state_root
-                            })
-                    })
-                    .map_err(|e| {
-                        format!("Failed to rebuild the state index: {}", e)
-                    })?;
-            }
-            concrete_storage_manager
-        }
-        "flat" => {
-            let mut engine_config = EngineConfig::new(
-                storage_config.path_storage_dir.join("state_engine"),
-                snapshot_epoch_count,
-            );
-            engine_config.additional_maintained_snapshot_count =
-                conf.raw_conf.additional_maintained_snapshot_count;
-            engine_config.archive = matches!(node_type, NodeType::Archive);
-            engine_config.full_state_start_height =
-                storage_config.full_state_start_height();
-            engine_config.full_state_space = storage_config.single_mpt_space;
-            engine_config.sync_snapshots = SyncSnapshots {
-                stable_checkpoint: storage_config
-                    .provide_more_snapshot_for_sync
-                    .contains(
-                        &ProvideExtraSnapshotSyncConfig::StableCheckpoint,
-                    ),
-                before_stable_checkpoint: storage_config
-                    .keep_snapshot_before_stable_checkpoint,
-                era_genesis: storage_config.keep_era_genesis_snapshot,
-            };
-            StateEngine::open(engine_config).map_err(|e| {
-                format!("Failed to open the state engine: {}", e)
-            })?
-        }
-        other => return Err(format!("unknown state_engine {:?}", other)),
-    };
+    let engine_config = conf.state_engine_config(&node_type);
+    let snapshot_epoch_count = engine_config.snapshot_epoch_count;
+    let storage_manager: Arc<dyn NodeStorage> =
+        StateEngine::open(engine_config)
+            .map_err(|e| format!("Failed to open the state engine: {}", e))?;
 
     {
         let storage_manager_log_weak_ptr = Arc::downgrade(&storage_manager);

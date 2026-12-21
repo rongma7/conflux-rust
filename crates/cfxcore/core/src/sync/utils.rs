@@ -13,9 +13,8 @@ use cfx_parameters::{
     tx_pool::TXPOOL_DEFAULT_NONCE_BITS,
     WORKER_COMPUTATION_PARALLELISM,
 };
-use cfx_storage::{
-    NodeStorage, StorageConfiguration, StorageEngine, StorageManager,
-};
+use cfx_state_engine::{EngineConfig, StateEngine};
+use cfx_storage::{NodeStorage, StorageEngine};
 use cfx_types::{
     address_util::AddressUtil, Address, AddressSpaceUtil, AllChainID, H256,
     U256,
@@ -130,14 +129,12 @@ pub fn initialize_data_manager(
         WORKER_COMPUTATION_PARALLELISM,
     )));
 
-    let storage_manager: Arc<dyn NodeStorage> = Arc::new(
-        StorageManager::new(StorageConfiguration::new_default(
-            db_dir,
+    let storage_manager: Arc<dyn NodeStorage> =
+        StateEngine::open(EngineConfig::new(
+            Path::new(db_dir).join("state_engine"),
             cfx_parameters::consensus::SNAPSHOT_EPOCHS_CAPACITY,
-            cfx_parameters::consensus::ERA_DEFAULT_EPOCH_COUNT,
         ))
-        .expect("Failed to initialize storage."),
-    );
+        .expect("Failed to initialize storage.");
 
     let mut genesis_accounts = HashMap::new();
     genesis_accounts.insert(

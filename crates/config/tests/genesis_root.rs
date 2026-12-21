@@ -10,7 +10,8 @@ use std::{fs, path::PathBuf, sync::Arc};
 use cfx_config::Configuration;
 use cfx_executor::machine::{Machine, VmFactory};
 use cfx_parameters::genesis::GENESIS_ACCOUNT_ADDRESS;
-use cfx_storage::{StorageEngine, StorageManager};
+use cfx_state_engine::StateEngine;
+use cfx_storage::StorageEngine;
 use cfx_types::{H256, U256};
 use cfxcore::{
     genesis_block::{default as genesis_default, genesis_block},
@@ -77,8 +78,8 @@ fn local_test() -> Configuration {
     conf.raw_conf.dao_vote_transition_height = Some(1 << 31);
     conf.raw_conf.cip172_transition_height = Some(1 << 31);
     // Only an archive node honours this flag, hence `NodeType::Archive` for
-    // this case: it is the one configuration that also builds the single MPT
-    // replica while committing the genesis.
+    // this case: it is the one configuration that also serves the whole state
+    // of every confirmed epoch (formerly from a single MPT replica).
     conf.raw_conf.enable_single_mpt_storage = true;
     conf
 }
@@ -148,10 +149,9 @@ fn build(case: &Case) -> (H256, H256) {
     let mut conf = case.conf.clone();
     conf.raw_conf.conflux_data_dir = dir.to_str().unwrap().to_string();
 
-    let storage_manager: Arc<dyn StorageEngine> = Arc::new(
-        StorageManager::new(conf.storage_config(&case.node_type))
-            .expect("failed to initialize storage"),
-    );
+    let storage_manager: Arc<dyn StorageEngine> =
+        StateEngine::open(conf.state_engine_config(&case.node_type))
+            .expect("failed to initialize storage");
     let machine = Arc::new(Machine::new_with_builtin(
         conf.common_params(),
         VmFactory::new(1024 * 32),

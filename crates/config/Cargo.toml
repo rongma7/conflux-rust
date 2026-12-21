@@ -23,6 +23,7 @@ cfx-addr = { workspace = true }
 cfxcore = { workspace = true }
 cfx-internal-common = { workspace = true }
 cfx-parameters = { workspace = true }
+cfx-state-engine = { workspace = true }
 cfx-storage = { workspace = true }
 cfx-types = { workspace = true }
 diem-types = { workspace = true }
