@@ -165,6 +165,11 @@ pub struct FlatStore {
     background_running: Arc<AtomicBool>,
     /// A reclamation of the history below the floor is running.
     reclaim_running: Arc<AtomicBool>,
+    /// The threads of the background work and of the reclamations; joined
+    /// when the store is dropped, so that the databases are closed then.
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The store is being dropped: a reclamation stops between batches.
+    closing: Arc<AtomicBool>,
     /// The limits of each batch of a reclamation.
     reclaim_limits: ReclaimLimits,
     /// The limits of each batch a confirmation writes to the history.
@@ -287,6 +292,8 @@ impl FlatStore {
             confirmations: Default::default(),
             background_running: Default::default(),
             reclaim_running: Default::default(),
+            threads: Default::default(),
+            closing: Default::default(),
             reclaim_limits: ReclaimLimits::default(),
             confirm_limits: ConfirmLimits::default(),
             read_waits: Default::default(),
@@ -648,6 +655,7 @@ impl FlatStore {
             return false;
         }
         let running = self.reclaim_running.clone();
+        let closing = self.closing.clone();
         let reclaim = reclaim.with_limits(self.reclaim_limits);
         let spawned = std::thread::Builder::new()
             .name("flat store reclamation".into())
@@ -655,7 +663,9 @@ impl FlatStore {
                 let started = Instant::now();
                 let (mut batches, mut versions, mut longest) =
                     (0u64, 0u64, Duration::ZERO);
-                loop {
+                // A reclamation stopped early is picked up by the next
+                // raise of the floor.
+                while !closing.load(Ordering::Acquire) {
                     let batch_started = Instant::now();
                     match reclaim.run_batch() {
                         Ok(batch) => {
@@ -684,10 +694,14 @@ impl FlatStore {
                     started.elapsed(),
                     longest
                 );
+                drop(reclaim);
                 running.store(false, Ordering::Release);
             });
         match spawned {
-            Ok(_) => true,
+            Ok(handle) => {
+                self.keep_thread(handle);
+                true
+            }
             Err(e) => {
                 log::warn!(
                     "flat store: cannot spawn the reclamation thread: {}",
@@ -765,12 +779,33 @@ impl FlatStore {
                 }
                 running.store(false, Ordering::Release);
             });
-        if let Err(e) = spawned {
-            log::warn!(
-                "flat store: cannot spawn the maintenance thread: {}",
-                e
-            );
-            self.background_running.store(false, Ordering::Release);
+        match spawned {
+            Ok(handle) => self.keep_thread(handle),
+            Err(e) => {
+                log::warn!(
+                    "flat store: cannot spawn the maintenance thread: {}",
+                    e
+                );
+                self.background_running.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Keep a background thread to join on drop; forget those finished.
+    fn keep_thread(&self, handle: std::thread::JoinHandle<()>) {
+        let mut threads = self.threads.lock();
+        threads.retain(|t| !t.is_finished());
+        threads.push(handle);
+    }
+}
+
+impl Drop for FlatStore {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        for t in self.threads.get_mut().drain(..) {
+            if t.join().is_err() {
+                log::warn!("flat store: a background thread panicked");
+            }
         }
     }
 }

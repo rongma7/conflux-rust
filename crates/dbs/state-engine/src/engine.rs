@@ -779,6 +779,9 @@ impl StateEngine {
                         confirmed, e
                     ),
                 }
+                // Let go of the store before saying so: whoever waits for
+                // this may close the engine and open its directory again.
+                drop(flat);
                 running.store(false, Ordering::Release);
             })
             .expect("spawn the flat store confirmation thread");
