@@ -88,12 +88,13 @@ impl Pending {
     }
 }
 
-/// Entries of an undo layer put back per write batch when undoing a cut
-/// change. Small under the unit tests, to cross batches.
+/// Entries of a layer moved per write batch: when undoing a cut change, and
+/// when dropping a version. Small under the unit tests, to cross batches.
 #[cfg(not(test))]
 const UNDO_BATCH: usize = 1 << 15;
 #[cfg(test)]
 const UNDO_BATCH: usize = 3;
+const LAYER_CHUNK: usize = UNDO_BATCH;
 
 fn db_err(e: rocksdb::Error) -> String { format!("snapshot store: {}", e) }
 
@@ -104,6 +105,9 @@ pub struct SnapshotStore {
     /// Leave the rows of a failed merge as a crash would.
     #[cfg(test)]
     pub(super) leave_cut_merges: std::sync::atomic::AtomicBool,
+    /// Fail a drop that folds into the base after this many batches.
+    #[cfg(test)]
+    pub(super) cut_folds_after: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Default)]
@@ -252,6 +256,8 @@ impl SnapshotStore {
             writer: Mutex::new(()),
             #[cfg(test)]
             leave_cut_merges: Default::default(),
+            #[cfg(test)]
+            cut_folds_after: usize::MAX.into(),
         })
     }
 
@@ -616,6 +622,16 @@ impl SnapshotStore {
     }
 
     /// Forget version `id`; versions built on it stay readable.
+    ///
+    /// Rows move in batches of a bounded size, so that dropping a version
+    /// with a large layer does not take memory in proportion; each batch
+    /// leaves every version reading as before:
+    /// - entries copied into a version's layer equal what it read through the
+    ///   version it links to;
+    /// - rows folded into the base go with the rows they overwrite into the
+    ///   dropped version's layer, which its reads look at first meanwhile.
+    ///
+    /// The last batch records the new links.
     pub fn drop_version(&self, id: &H256) -> Result<()> {
         let _w = self.writer.lock();
         let mut next = self.versions.read().clone();
@@ -630,32 +646,35 @@ impl SnapshotStore {
             .map(|(k, _)| *k)
             .collect();
         children.sort();
-        let mut batch = WriteBatch::default();
         let (base, layer) = (self.cf(CF_BASE), self.cf(CF_LAYER));
+        let mut last = WriteBatch::default();
         let mut changed = children.clone();
         match v.link {
             Some(link) => {
                 // row(child) = its layer, else row(v) = v's layer, else
                 // row(link): copy v's entries the child does not override.
-                let own = self.layer_entries(v.vid)?;
                 for c in &children {
                     let cvid = next.map[c].vid;
-                    for (pos, entry) in &own {
-                        let k = layer_key(cvid, pos);
-                        if self
-                            .db
-                            .get_pinned_cf(layer, &k)
-                            .map_err(db_err)?
-                            .is_none()
-                        {
-                            batch.put_cf(layer, &k, entry);
+                    self.layer_chunks(v.vid, |chunk| {
+                        let mut batch = WriteBatch::default();
+                        for (pos, entry) in &chunk {
+                            let k = layer_key(cvid, pos);
+                            if self
+                                .db
+                                .get_pinned_cf(layer, &k)
+                                .map_err(db_err)?
+                                .is_none()
+                            {
+                                batch.put_cf(layer, &k, entry);
+                            }
                         }
-                    }
+                        self.db.write(batch).map_err(db_err)
+                    })?;
                     next.map.get_mut(c).unwrap().link = Some(link);
                 }
             }
             None if children.is_empty() => {
-                batch.delete_range_cf(base, &[][..], &[0xffu8][..]);
+                last.delete_range_cf(base, &[][..], &[0xffu8][..]);
                 next.base = None;
             }
             None => {
@@ -663,37 +682,91 @@ impl SnapshotStore {
                 // relative to v, get v's rows wherever the new base differs.
                 let heir = children[0];
                 let heir_vid = next.map[&heir].vid;
-                let heir_entries = self.layer_entries(heir_vid)?;
                 for c in &children[1..] {
                     let cvid = next.map[c].vid;
-                    for (pos, _) in &heir_entries {
-                        let k = layer_key(cvid, pos);
-                        if self
-                            .db
-                            .get_pinned_cf(layer, &k)
-                            .map_err(db_err)?
-                            .is_none()
-                        {
-                            let old = self
+                    self.layer_chunks(heir_vid, |chunk| {
+                        let mut batch = WriteBatch::default();
+                        for (pos, _) in &chunk {
+                            let k = layer_key(cvid, pos);
+                            if self
                                 .db
-                                .get_pinned_cf(base, pos)
-                                .map_err(db_err)?;
-                            batch.put_cf(
-                                layer,
-                                &k,
-                                &layer_value(old.as_deref()),
-                            );
+                                .get_pinned_cf(layer, &k)
+                                .map_err(db_err)?
+                                .is_none()
+                            {
+                                let old = self
+                                    .db
+                                    .get_pinned_cf(base, pos)
+                                    .map_err(db_err)?;
+                                batch.put_cf(
+                                    layer,
+                                    &k,
+                                    &layer_value(old.as_deref()),
+                                );
+                            }
                         }
-                    }
+                        self.db.write(batch).map_err(db_err)
+                    })?;
                     next.map.get_mut(c).unwrap().link = Some(heir);
                 }
-                for (pos, entry) in &heir_entries {
-                    match entry[0] {
-                        0 => batch.delete_cf(base, pos),
-                        _ => batch.put_cf(base, pos, &entry[1..]),
+                // Fold the heir's layer into the base, v's reads going to
+                // the rows it overwrites; a cut fold is undone on opening.
+                let mut first = true;
+                #[cfg(test)]
+                let mut batches = 0;
+                let folded = self.layer_chunks(heir_vid, |chunk| {
+                    #[cfg(test)]
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        if batches == self.cut_folds_after.load(Relaxed) {
+                            return Err("cut".into());
+                        }
+                        batches += 1;
                     }
+                    let mut batch = WriteBatch::default();
+                    if first {
+                        let pending = Pending {
+                            undo: Some(v.vid),
+                            unrecorded: None,
+                        };
+                        batch.put_cf(
+                            self.cf(CF_META),
+                            META_PENDING,
+                            &pending.encode(),
+                        );
+                    }
+                    for (pos, entry) in &chunk {
+                        let old =
+                            self.db.get_pinned_cf(base, pos).map_err(db_err)?;
+                        batch.put_cf(
+                            layer,
+                            &layer_key(v.vid, pos),
+                            &layer_value(old.as_deref()),
+                        );
+                        match entry[0] {
+                            0 => batch.delete_cf(base, pos),
+                            _ => batch.put_cf(base, pos, &entry[1..]),
+                        }
+                    }
+                    let mut versions = self.versions.write();
+                    self.db.write(batch).map_err(db_err)?;
+                    versions.undoing = Some(v.vid);
+                    first = false;
+                    Ok(())
+                });
+                if let Err(e) = folded {
+                    #[cfg(test)]
+                    if self
+                        .leave_cut_merges
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(e);
+                    }
+                    Self::finish_cut_merge(&self.db)?;
+                    self.versions.write().undoing = None;
+                    return Err(e);
                 }
-                batch.delete_range_cf(
+                last.delete_range_cf(
                     layer,
                     &heir_vid.to_be_bytes(),
                     &(heir_vid + 1).to_be_bytes(),
@@ -702,33 +775,55 @@ impl SnapshotStore {
                 next.base = Some(heir);
             }
         }
-        batch.delete_range_cf(
+        last.delete_range_cf(
             layer,
             &v.vid.to_be_bytes(),
             &(v.vid + 1).to_be_bytes(),
         );
+        last.delete_cf(self.cf(CF_META), META_PENDING);
         next.map.remove(id);
+        next.undoing = None;
         changed.retain(|c| c != id);
-        self.stage_versions(&mut batch, &next, &changed, &[*id])?;
+        self.stage_versions(&mut last, &next, &changed, &[*id])?;
         let mut versions = self.versions.write();
-        self.db.write(batch).map_err(db_err)?;
+        self.db.write(last).map_err(db_err)?;
         *versions = next;
         Ok(())
     }
 
-    /// Every entry of the layer of version number `vid`, by position.
-    fn layer_entries(&self, vid: u32) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
+    /// The entries of the layer of version number `vid`, by position, handed
+    /// to `f` in chunks of at most `LAYER_CHUNK`. Each chunk is read anew
+    /// from where the last ended, so no iterator stays open while `f`
+    /// writes.
+    fn layer_chunks(
+        &self, vid: u32,
+        mut f: impl FnMut(Vec<(Vec<u8>, Vec<u8>)>) -> Result<()>,
+    ) -> Result<()> {
         let prefix = vid.to_be_bytes();
-        let mode = IteratorMode::From(&prefix, Direction::Forward);
-        for item in self.db.iterator_cf(self.cf(CF_LAYER), mode) {
-            let (k, v) = item.map_err(db_err)?;
-            if !k.starts_with(&prefix) {
-                break;
+        let mut from = prefix.to_vec();
+        loop {
+            let mut chunk = Vec::new();
+            let mut more = false;
+            let mode = IteratorMode::From(&from, Direction::Forward);
+            for item in self.db.iterator_cf(self.cf(CF_LAYER), mode) {
+                let (k, v) = item.map_err(db_err)?;
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                if chunk.len() == LAYER_CHUNK {
+                    from = k.to_vec();
+                    more = true;
+                    break;
+                }
+                chunk.push((k[4..].to_vec(), v.to_vec()));
             }
-            out.push((k[4..].to_vec(), v.to_vec()));
+            if !chunk.is_empty() {
+                f(chunk)?;
+            }
+            if !more {
+                return Ok(());
+            }
         }
-        Ok(out)
     }
 
     fn stage_versions(

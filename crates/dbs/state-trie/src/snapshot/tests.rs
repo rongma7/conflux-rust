@@ -525,3 +525,80 @@ fn a_cut_merge_changes_no_version() {
         cut_fork
     );
 }
+
+/// Dropping the base folds its heir's layer into the base in batches: one
+/// cut after any batch changes no version, while the store stays open (the
+/// fold taken back at once, or left as a crash would leave it) and once it
+/// is opened again; the drop then goes through.
+#[test]
+fn a_cut_fold_changes_no_version() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Lcg(83);
+    let mut cut = 0;
+    for trial in 0..16u64 {
+        let leave = trial % 2 == 1;
+        let path = dir.path().join(format!("t{}", trial));
+        let mut store = SnapshotStore::open(&path, 8 << 20).unwrap();
+        let mut maps: BTreeMap<H256, Map> = BTreeMap::new();
+        let genesis = random_map(&mut r, 300);
+        {
+            let mut w = store.bulk_writer().unwrap();
+            let mut b =
+                Builder::new(|pos: &[u8], row: Vec<u8>| w.put(pos, row));
+            for (k, v) in &genesis {
+                b.push(k, v.clone().into_boxed_slice()).unwrap();
+            }
+            let parts = b.finish().unwrap();
+            drop(w);
+            store.finish_bulk(id(1), parts).unwrap();
+        }
+        maps.insert(id(1), genesis);
+        // Versions on the base and forks off them, so that the base has
+        // several children when it is dropped.
+        for next_id in 2..8u64 {
+            let live: Vec<H256> = maps.keys().copied().collect();
+            let parent = live[r.below(live.len() as u32) as usize];
+            let pmap = maps[&parent].clone();
+            let n = 30 + r.below(60) as usize;
+            let changes = random_changes(&mut r, &pmap, n);
+            store
+                .merge(&parent, id(next_id), &changes, &MapLeaves(&pmap))
+                .unwrap();
+            let mut m = pmap;
+            apply_to_map(&mut m, &changes);
+            maps.insert(id(next_id), m);
+        }
+        while maps.len() > 1 {
+            let base = store.base().unwrap();
+            let has_child = maps.len() > 1;
+            if has_child && r.below(2) == 0 {
+                store.leave_cut_merges.store(leave, Relaxed);
+                store.cut_folds_after.store(r.below(6) as usize, Relaxed);
+                if store.drop_version(&base).is_err() {
+                    cut += 1;
+                    check_store(&store, &maps, &mut r);
+                    if leave {
+                        drop(store);
+                        store = SnapshotStore::open(&path, 8 << 20).unwrap();
+                    }
+                    check_store(&store, &maps, &mut r);
+                    assert!(store.leftovers().1.is_none());
+                    store.cut_folds_after.store(usize::MAX, Relaxed);
+                    store.leave_cut_merges.store(false, Relaxed);
+                    continue;
+                }
+                store.cut_folds_after.store(usize::MAX, Relaxed);
+                store.leave_cut_merges.store(false, Relaxed);
+            } else {
+                store.drop_version(&base).unwrap();
+            }
+            maps.remove(&base);
+            check_store(&store, &maps, &mut r);
+            let (vids, pending) = store.leftovers();
+            assert!(pending.is_none());
+            assert!(vids.is_subset(&store.layer_vids()));
+        }
+    }
+    assert!(cut > 15, "only {} folds were cut", cut);
+}
