@@ -25,4 +25,5 @@ rand_chacha = { workspace = true }
 rayon = { workspace = true }
 rlp = { workspace = true }
 tempfile = { workspace = true }
-tikv-jemallocator = { workspace = true }
+# The stats are for the scale bench's memory columns.
+tikv-jemallocator = { workspace = true, features = ["stats"] }

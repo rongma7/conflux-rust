@@ -26,6 +26,13 @@
 //! - `disk.csv`: every 5 s, the bytes under each directory of the engine, the
 //!   RSS, the I/O and jemalloc's statistics;
 //! - `final_sizes.txt`, `log.txt` (log records of level info and above).
+//!
+//! With `MALLOC_CONF=prof:true,lg_prof_sample:19` and `LB_PROF_SECS=<n>` it
+//! dumps a heap profile every n seconds into `LB_DIR` (read them with
+//! jeprof). `LB_SNAPSHOT_CACHE_MB` sets the block cache of the snapshot
+//! node table (default the engine's, 1024). Every 1000 epochs the progress line
+//! also gives what the engine reports of its own memory (`heap_size`: the delta
+//! tries and records).
 
 use cfx_state_engine::{EngineConfig, StateEngine, SyncSnapshots};
 use cfx_storage::{
@@ -300,6 +307,24 @@ mod je {
         ]
         .map(read_usize)
     }
+
+    /// Dumps a heap profile to `path`; does nothing unless profiling is on
+    /// (`MALLOC_CONF=prof:true`).
+    pub fn dump_profile(path: &std::path::Path) -> bool {
+        let name = CString::new("prof.dump").unwrap();
+        let file = CString::new(path.to_str().unwrap()).unwrap();
+        let mut p: *const c_char = file.as_ptr();
+        let rc = unsafe {
+            mallctl(
+                name.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut p as *mut *const c_char as *mut c_void,
+                std::mem::size_of::<*const c_char>(),
+            )
+        };
+        rc == 0
+    }
 }
 
 /// Writes the log records of level info and above to a file, each with the
@@ -357,8 +382,15 @@ fn main() {
     // defaults of crates/config/src/configuration.rs: one more period kept,
     // the snapshots for sync at the checkpoint, before it, and at the era
     // genesis.
-    let mut config = EngineConfig::new(data_dir.clone(), p.snapshot_epochs as u32);
+    let mut config =
+        EngineConfig::new(data_dir.clone(), p.snapshot_epochs as u32);
     config.additional_maintained_snapshot_count = 1;
+    // LB_SNAPSHOT_CACHE_MB: the block cache of the snapshot node table.
+    config.snapshot_cache_bytes = env_u64(
+        "LB_SNAPSHOT_CACHE_MB",
+        (config.snapshot_cache_bytes >> 20) as u64,
+    ) as usize
+        * (1 << 20);
     config.sync_snapshots = SyncSnapshots {
         stable_checkpoint: true,
         before_stable_checkpoint: true,
@@ -382,6 +414,8 @@ fn main() {
         let tip = tip_shared.clone();
         let data_dir = data_dir.clone();
         let engine = engine.clone();
+        let prof_every = env_f64("LB_PROF_SECS", 0.0);
+        let prof_dir = p.dir.clone();
         let mut disk_out = fs::File::create(p.dir.join("disk.csv")).unwrap();
         let mut snap_out =
             fs::File::create(p.dir.join("snapshots.csv")).unwrap();
@@ -398,6 +432,7 @@ fn main() {
                 .unwrap();
             let mut running: HashMap<EpochId, (u64, f64)> = HashMap::new();
             let mut last_disk = -10.0;
+            let mut last_prof = 0.0;
             while !stop.load(Ordering::Relaxed) {
                 let t = start.elapsed().as_secs_f64();
                 let now = engine.snapshots_in_progress();
@@ -446,6 +481,14 @@ fn main() {
                     )
                     .unwrap();
                     disk_out.flush().unwrap();
+                }
+                if prof_every > 0.0 && t - last_prof >= prof_every {
+                    last_prof = t;
+                    je::dump_profile(&prof_dir.join(format!(
+                        "heap.{:06}.{}.heap",
+                        t as u64,
+                        tip.load(Ordering::Relaxed)
+                    )));
                 }
                 thread::sleep(Duration::from_millis(100));
             }
@@ -623,14 +666,21 @@ fn main() {
         )
         .unwrap();
         if height % 1000 == 0 || height == load_epochs {
+            let engine_heap = cfx_storage::NodeStorage::heap_size(
+                &*engine,
+                &mut malloc_size_of::new_malloc_size_ops(),
+            );
+            let je = je::stats();
             println!(
                 "height {} elapsed {:.0}s window {:.1}s max-epoch {:.3}s \
-                 rss {}MB",
+                 rss {}MB je-allocated {}MB engine-heap {}MB",
                 height,
                 start.elapsed().as_secs_f64(),
                 window_start.elapsed().as_secs_f64(),
                 window_max,
                 rss_bytes() >> 20,
+                je[0] >> 20,
+                engine_heap >> 20,
             );
             window_start = Instant::now();
             window_max = 0.0;
