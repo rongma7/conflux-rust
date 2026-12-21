@@ -23,5 +23,6 @@ primitives = { workspace = true, features = ["test_no_account_length_check"] }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 rayon = { workspace = true }
+rlp = { workspace = true }
 tempfile = { workspace = true }
 tikv-jemallocator = { workspace = true }

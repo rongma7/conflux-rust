@@ -419,6 +419,12 @@ impl StateEngine {
     }
 
     /// Whether a snapshot version is made, for tests and measurements.
+    /// The snapshot versions being made now, by the epoch they are the
+    /// state of.
+    pub fn snapshots_in_progress(&self) -> Vec<EpochId> {
+        self.making.lock().keys().copied().collect()
+    }
+
     pub fn snapshot_made(&self, id: &EpochId) -> bool {
         self.snapshots.root(id).is_some()
     }
