@@ -30,7 +30,7 @@
 //! With `MALLOC_CONF=prof:true,lg_prof_sample:19` and `LB_PROF_SECS=<n>` it
 //! dumps a heap profile every n seconds into `LB_DIR` (read them with
 //! jeprof). `LB_SNAPSHOT_CACHE_MB` sets the block cache of the snapshot
-//! node table (default the engine's, 1024). Every 1000 epochs the progress line
+//! node table (default the engine's, 256). Every 1000 epochs the progress line
 //! also gives what the engine reports of its own memory (`heap_size`: the delta
 //! tries and records).
 

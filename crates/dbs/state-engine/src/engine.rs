@@ -106,7 +106,7 @@ impl EngineConfig {
             path,
             snapshot_epoch_count,
             additional_maintained_snapshot_count: 1,
-            snapshot_cache_bytes: 1 << 30,
+            snapshot_cache_bytes: 256 << 20,
             archive: false,
             full_state_start_height: None,
             full_state_space: None,
