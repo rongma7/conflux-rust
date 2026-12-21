@@ -189,7 +189,9 @@ class StateLowerBoundAdvanceTest(ConfluxTestFramework):
             return False
 
         # wait_until polls every half second, so that is the trickle rate.
-        wait_until(advanced, timeout=120)
+        # A PoS round that times out holds the decision for tens of seconds,
+        # longer still on a loaded machine.
+        wait_until(advanced, timeout=300)
 
     def pos_decision_height(self, client):
         return int(client.pos_status()["pivotDecision"]["height"], 0)
