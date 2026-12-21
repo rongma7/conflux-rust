@@ -142,26 +142,13 @@ pub struct OpenOptions {
     /// when an epoch's whole state is served below the openable bound (on an
     /// archive node), which may cover one space only.
     pub space: Option<Space>,
-    /// Fail immediately instead of waiting when the engine has reached its
-    /// limit of concurrently opened snapshots.
-    pub try_open: bool,
 }
 
 impl OpenOptions {
-    pub fn new() -> Self {
-        Self {
-            space: None,
-            try_open: false,
-        }
-    }
+    pub fn new() -> Self { Self { space: None } }
 
     pub fn with_space(mut self, space: Option<Space>) -> Self {
         self.space = space;
-        self
-    }
-
-    pub fn with_try_open(mut self, try_open: bool) -> Self {
-        self.try_open = try_open;
         self
     }
 }

@@ -105,7 +105,7 @@ impl ConsensusGraph {
             .clone()
             .open_state(
                 StorageVersion::Epoch(*hash),
-                OpenOptions::new().with_try_open(true).with_space(space),
+                OpenOptions::new().with_space(space),
             )
             .map_err(|e| format!("Error to get state, err={:?}", e))?;
 

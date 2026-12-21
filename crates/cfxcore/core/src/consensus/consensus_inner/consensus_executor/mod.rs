@@ -1718,9 +1718,7 @@ impl ConsensusExecutionHandler {
                 .clone()
                 .open_state(
                     StorageVersion::Epoch(*epoch_id),
-                    OpenOptions::new()
-                        .with_try_open(true)
-                        .with_space(state_space),
+                    OpenOptions::new().with_space(state_space),
                 )?
                 .ok_or("state deleted")?,
         );
