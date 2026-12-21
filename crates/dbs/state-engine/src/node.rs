@@ -165,7 +165,7 @@ impl ExportableState for ExportView {
             !only_account_key
                 || matches!(key.key, primitives::StorageKey::AccountKey(_))
         };
-        let (upper, seen) = self.view.upper_layers(&prefix);
+        let (upper, seen) = self.view.upper_layers(&prefix)?;
         for (k, v) in upper {
             if keep(&k) {
                 callback((k, v));

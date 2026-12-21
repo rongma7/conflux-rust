@@ -983,3 +983,84 @@ fn genesis_opens_after_collection_and_restart() {
         assert_eq!(desc.with(|k| view.get(k).unwrap()), expect);
     }
 }
+
+/// Below the confirmed height the engine keeps only some delta tries and
+/// replays the others from the log when a scan or a proof needs them: an
+/// engine that keeps every third height answers every openable epoch's
+/// scans and proofs as one that keeps them all.
+#[test]
+fn replayed_tries_answer_as_kept_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open = |name: &str, stride: u64| {
+        let mut config = EngineConfig::new(tmp.path().join(name), N);
+        config.snapshot_cache_bytes = 8 << 20;
+        config.flat_confirm_interval = 7;
+        config.trie_version_stride = stride;
+        StateEngine::open(config).unwrap()
+    };
+    let all = open("all", 1);
+    let some = open("some", 3);
+    let mut rng = ChaChaRng::from_seed([13; 32]);
+    let pool = key_pool(&mut rng, 12);
+    let mut pivot: Vec<EpochId> = vec![];
+    for h in 0..=6 * N as usize {
+        let id = H256::from_low_u64_be(h as u64 + 1);
+        let changeset = random_changeset(&mut rng, &pool);
+        let parent = match h {
+            0 => StorageVersion::Empty,
+            _ => StorageVersion::Epoch(pivot[h - 1]),
+        };
+        let meta = CommitMeta {
+            epoch_id: id,
+            height: h as u64,
+        };
+        let a = all.clone().commit(parent, changeset.clone(), meta).unwrap();
+        let b = some.clone().commit(parent, changeset, meta).unwrap();
+        assert_eq!(a, b);
+        pivot.push(id);
+    }
+    let confirmed = 5 * N as u64 + 3;
+    let mut bound = 0;
+    for e in [&all, &some] {
+        e.wait_for_snapshots();
+        bound = e.notify_state_confirmed(&Confirmed {
+            height: confirmed,
+            pivot: &pivot,
+            checkpoint: 0,
+            era: 20000,
+        });
+        e.wait_for_flat_confirmation();
+    }
+    let kept = |e: &Arc<StateEngine>| e.tables.read().versions.len();
+    assert!(
+        kept(&some) < kept(&all),
+        "nothing was replayed: {} tries kept, {} with all",
+        kept(&some),
+        kept(&all)
+    );
+    let mut replayed = 0;
+    for (h, id) in pivot.iter().enumerate() {
+        let (Some(a), Some(b)) =
+            (all.view(id).unwrap(), some.view(id).unwrap())
+        else {
+            assert!((h as u64) < bound, "epoch {} does not open", h);
+            continue;
+        };
+        replayed += b.tries.get().is_none() as usize;
+        for desc in &pool.keys {
+            let pa = desc.with(|k| a.get_with_proof(k).unwrap());
+            let pb = desc.with(|k| b.get_with_proof(k).unwrap());
+            assert!(pa == pb, "epoch {}", h);
+        }
+        for (address, space, _) in &pool.accounts {
+            let prefix =
+                StorageKey::new_account_key(address).with_space(*space);
+            let mut sa: Vec<_> = a.iter_prefix(prefix).unwrap().collect();
+            let mut sb: Vec<_> = b.iter_prefix(prefix).unwrap().collect();
+            sa.sort();
+            sb.sort();
+            assert_eq!(sa, sb, "epoch {}", h);
+        }
+    }
+    assert!(replayed > 5, "only {} epochs were replayed", replayed);
+}

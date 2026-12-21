@@ -11,7 +11,13 @@ use cfx_state_trie::{
 };
 use cfx_storage::{Error, MptKeyValue, Result, StorageView};
 use primitives::{EpochId, StorageKey, StorageKeyWithSpace, NULL_EPOCH};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
+
+/// An epoch's delta trie and, if it has one, its intermediate trie.
+pub(crate) type Tries = (TrieVersion, Option<TrieVersion>);
 
 /// The empty base: nothing in it.
 pub struct EmptyView;
@@ -33,21 +39,33 @@ pub struct EpochView {
     pub(crate) engine: Arc<StateEngine>,
     pub(crate) epoch: EpochId,
     pub(crate) record: Arc<EpochRecord>,
-    pub(crate) delta: TrieVersion,
-    pub(crate) intermediate: Option<TrieVersion>,
+    /// Set when the view opens if the engine keeps them, else replayed the
+    /// first time a scan or a proof needs them: plain reads go to the flat
+    /// store.
+    pub(crate) tries: OnceLock<Tries>,
     /// Read from the tries alone: an epoch before the first snapshot that
     /// the flat store has dropped.
     pub(crate) tries_only: bool,
 }
 
 impl EpochView {
+    pub(crate) fn tries(&self) -> Result<&Tries> {
+        if let Some(t) = self.tries.get() {
+            return Ok(t);
+        }
+        let t = self.engine.epoch_tries(&self.epoch, &self.record)?;
+        let _ = self.tries.set(t);
+        Ok(self.tries.get().unwrap())
+    }
+
     /// The first two steps of the old lookup: the entries under `prefix`
     /// in the delta trie, then in the intermediate trie, a key in the
     /// first hiding the same key in the second. Answers the entries that
     /// are not tombstones, and every key seen, to hide in the snapshot.
     pub(crate) fn upper_layers(
         &self, prefix: &StorageKeyWithSpace,
-    ) -> (Vec<MptKeyValue>, HashSet<Vec<u8>>) {
+    ) -> Result<(Vec<MptKeyValue>, HashSet<Vec<u8>>)> {
+        let (delta, intermediate) = self.tries()?;
         let address_prefix = match prefix.key {
             StorageKey::AddressPrefixKey(p) => Some(p),
             _ => None,
@@ -55,10 +73,8 @@ impl EpochView {
         let mut result = Vec::new();
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let r = &self.record;
-        let mut layers = vec![(&self.delta, &r.delta_padding)];
-        if let (Some(t), Some(p)) =
-            (&self.intermediate, &r.intermediate_padding)
-        {
+        let mut layers = vec![(delta, &r.delta_padding)];
+        if let (Some(t), Some(p)) = (intermediate, &r.intermediate_padding) {
             layers.push((t, p));
         }
         for (trie, padding) in layers {
@@ -75,7 +91,7 @@ impl EpochView {
                 }
             }
         }
-        (result, seen)
+        Ok((result, seen))
     }
 }
 
@@ -89,9 +105,9 @@ impl StorageView for EpochView {
     fn get(&self, key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
         if self.tries_only {
             let r = &self.record;
-            let mut layers = vec![(&self.delta, &r.delta_padding)];
-            if let (Some(t), Some(p)) =
-                (&self.intermediate, &r.intermediate_padding)
+            let (delta, intermediate) = self.tries()?;
+            let mut layers = vec![(delta, &r.delta_padding)];
+            if let (Some(t), Some(p)) = (intermediate, &r.intermediate_padding)
             {
                 layers.push((t, p));
             }
@@ -122,7 +138,7 @@ impl StorageView for EpochView {
     fn iter_prefix(
         &self, prefix: StorageKeyWithSpace,
     ) -> Result<Box<dyn Iterator<Item = MptKeyValue>>> {
-        let (mut result, seen) = self.upper_layers(&prefix);
+        let (mut result, seen) = self.upper_layers(&prefix)?;
         let r = &self.record;
         if r.snapshot_id != NULL_EPOCH {
             let plain = prefix.to_key_bytes();

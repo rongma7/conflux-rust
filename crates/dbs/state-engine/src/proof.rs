@@ -107,14 +107,13 @@ impl EpochView {
     ) -> Result<(Option<Box<[u8]>>, StateProof)> {
         let mut proof = StateProof::default();
         let r = &self.record;
+        let (delta, intermediate) = self.tries()?;
         let delta_key = to_delta_mpt_key_bytes(&key, &r.delta_padding);
-        proof.with_delta(Self::trie_proof(&self.delta, &delta_key)?);
-        if let Some(v) = self.delta.get(&delta_key) {
+        proof.with_delta(Self::trie_proof(delta, &delta_key)?);
+        if let Some(v) = delta.get(&delta_key) {
             return Ok((non_empty(v), proof));
         }
-        if let (Some(t), Some(p)) =
-            (&self.intermediate, &r.intermediate_padding)
-        {
+        if let (Some(t), Some(p)) = (intermediate, &r.intermediate_padding) {
             let k = to_delta_mpt_key_bytes(&key, p);
             proof.with_intermediate(Self::trie_proof(t, &k)?);
             if let Some(v) = t.get(&k) {
@@ -168,12 +167,13 @@ impl EpochView {
         };
 
         let delta_key = to_delta_mpt_key_bytes(&key, &r.delta_padding);
-        let delta = in_trie(&self.delta, &delta_key);
+        let (delta_trie, intermediate_trie) = self.tries()?;
+        let delta = in_trie(delta_trie, &delta_key);
         if WITH_PROOF {
-            proof.with_delta(Self::trie_proof(&self.delta, &delta_key)?);
+            proof.with_delta(Self::trie_proof(delta_trie, &delta_key)?);
         }
 
-        let intermediate = match (&self.intermediate, &r.intermediate_padding) {
+        let intermediate = match (intermediate_trie, &r.intermediate_padding) {
             (Some(t), Some(p)) if !t.is_empty() => {
                 let k = to_delta_mpt_key_bytes(&key, p);
                 if WITH_PROOF {

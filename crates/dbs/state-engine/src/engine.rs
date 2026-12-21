@@ -6,7 +6,7 @@ use crate::{
     leaves::FlatLeaves,
     meta::MetaDb,
     record::EpochRecord,
-    view::{EmptyView, EpochView, FullStateView},
+    view::{EmptyView, EpochView, FullStateView, Tries},
 };
 use cfx_state_trie::{
     delta_key::{
@@ -32,7 +32,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -50,6 +50,10 @@ pub struct EngineConfig {
     pub snapshot_epoch_count: u32,
     /// How many periods below the confirmed height stay openable.
     pub additional_maintained_snapshot_count: u32,
+    /// Below the confirmed height, the delta tries kept in memory: those of
+    /// period ends and of heights that are multiples of this; the others
+    /// are replayed from the log when a scan or a proof needs them.
+    pub trie_version_stride: u64,
     /// Block cache of the snapshot node table.
     pub snapshot_cache_bytes: usize,
     /// Never raise the history floor of the flat store: the state of every
@@ -115,6 +119,7 @@ impl EngineConfig {
             path,
             snapshot_epoch_count,
             additional_maintained_snapshot_count: 1,
+            trie_version_stride: 500,
             snapshot_cache_bytes: 256 << 20,
             archive: false,
             full_state_start_height: None,
@@ -310,27 +315,35 @@ impl StateEngine {
         Ok(())
     }
 
-    /// The record and delta version of an epoch that can be opened.
+    /// The record of an epoch that can be opened, and its delta and
+    /// intermediate tries if they are kept (`None`: replayed when needed,
+    /// see [`StateEngine::epoch_tries`]).
     fn openable(
         &self, epoch: &EpochId,
-    ) -> Result<Option<(Arc<EpochRecord>, TrieVersion, Option<TrieVersion>)>>
-    {
+    ) -> Result<Option<(Arc<EpochRecord>, Option<Tries>)>> {
         let found = {
             let tables = self.tables.read();
             let Some(record) = tables.records.get(epoch).cloned() else {
                 return Ok(None);
             };
-            let Some(delta) = tables.versions.get(epoch).cloned() else {
-                return Ok(None);
-            };
             let intermediate = match &record.intermediate_padding {
-                None => None,
-                Some(_) => match tables.versions.get(&record.intermediate_id) {
-                    Some(v) => Some(v.clone()),
-                    None => return Ok(None),
-                },
+                None => Some(None),
+                Some(_) => tables
+                    .versions
+                    .get(&record.intermediate_id)
+                    .cloned()
+                    .map(Some),
             };
-            (record, delta, intermediate)
+            let tries = match (tables.versions.get(epoch), intermediate) {
+                (Some(d), Some(i)) => Some((d.clone(), i)),
+                // Above the bound every epoch stays openable, its delta
+                // trie kept or replayable from the log (see `collect`).
+                _ if record.height >= self.bound.load(Ordering::Acquire) => {
+                    None
+                }
+                _ => return Ok(None),
+            };
+            (record, tries)
         };
         // Before the first snapshot the tries hold the whole state, so an
         // epoch there stays open after the flat store dropped it: the
@@ -344,6 +357,71 @@ impl StateEngine {
             return Ok(None);
         }
         Ok(Some(found))
+    }
+
+    /// The delta trie of `epoch`: kept, or replayed from the log onto the
+    /// nearest ancestor whose trie is kept, or onto the empty trie its
+    /// period starts from. `None` when the epoch or a log is gone.
+    pub(crate) fn delta_version(
+        &self, epoch: &EpochId,
+    ) -> Result<Option<TrieVersion>> {
+        let mut chain = Vec::new();
+        let start = {
+            let tables = self.tables.read();
+            let mut e = *epoch;
+            loop {
+                if let Some(v) = tables.versions.get(&e) {
+                    break v.clone();
+                }
+                let Some(r) = tables.records.get(&e) else {
+                    return Ok(None);
+                };
+                if r.synced_parent_root.is_some() {
+                    // Its trie is always kept; gone, it is collected.
+                    return Ok(None);
+                }
+                chain.push((e, r.clone()));
+                match r.parent {
+                    Some(p) if p != r.intermediate_id => e = p,
+                    _ => break TrieVersion::new(),
+                }
+            }
+        };
+        let mut version = start;
+        for (e, r) in chain.iter().rev() {
+            let Some(changeset) = self.meta.changeset(e).map_err(err)? else {
+                return Ok(None);
+            };
+            Self::apply(&mut version, r, &changeset);
+        }
+        if let Some((e, r)) = chain.first() {
+            if version.merkle_root() != r.delta_root {
+                return Err(err(format!(
+                    "the log of epoch {:?} replays to a delta root other than \
+                     the recorded one",
+                    e
+                )));
+            }
+        }
+        Ok(Some(version))
+    }
+
+    /// The delta and intermediate tries of an epoch, replayed if not kept.
+    pub(crate) fn epoch_tries(
+        &self, epoch: &EpochId, record: &EpochRecord,
+    ) -> Result<Tries> {
+        let gone = |e: &EpochId| {
+            err(format!("the delta trie of epoch {:?} is collected", e))
+        };
+        let delta = self.delta_version(epoch)?.ok_or_else(|| gone(epoch))?;
+        let intermediate = match &record.intermediate_padding {
+            None => None,
+            Some(_) => Some(
+                self.delta_version(&record.intermediate_id)?
+                    .ok_or_else(|| gone(&record.intermediate_id))?,
+            ),
+        };
+        Ok((delta, intermediate))
     }
 
     /// The root of snapshot version `id`, whose base is version `base`;
@@ -407,11 +485,8 @@ impl StateEngine {
     ) -> std::result::Result<MerkleHash, String> {
         let started = Instant::now();
         let version = self
-            .tables
-            .read()
-            .versions
-            .get(id)
-            .cloned()
+            .delta_version(id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no delta trie of epoch {:?}", id))?;
         let mut changes: Vec<(Vec<u8>, Option<Box<[u8]>>)> = version
             .iter_prefix(&[])
@@ -503,18 +578,14 @@ impl StateEngine {
                 TrieVersion::new(),
             ));
         };
-        let (pr, pv) = {
-            let tables = self.tables.read();
-            match (tables.records.get(&p), tables.versions.get(&p)) {
-                (Some(r), Some(v)) => (r.clone(), v.clone()),
-                _ => {
-                    return Err(err(format!(
-                        "commit: the parent version {:?} is not available",
-                        parent
-                    )))
-                }
-            }
+        let unavailable = || {
+            err(format!(
+                "commit: the parent version {:?} is not available",
+                parent
+            ))
         };
+        let pr = self.record(&p).ok_or_else(unavailable)?;
+        let pv = self.delta_version(&p)?.ok_or_else(unavailable)?;
         if let Some(snapshot_root) = pr.synced_parent_root {
             // The child of the epoch a snapshot sync restored. The old
             // engine has neither the snapshot below the synced epoch nor
@@ -767,7 +838,25 @@ impl StateEngine {
             })
             .map(|(e, _)| *e)
             .collect();
-        tables.versions.retain(|e, _| versions.contains(e));
+        // Below the confirmed height no epoch is built on any more, and
+        // reads go to the flat store: keep the tries of the period ends
+        // (the intermediate tries and snapshots to come) and of every
+        // `trie_version_stride`-th height, and replay the others from the
+        // log when a scan or a proof needs them.
+        let confirmed = view.confirmed_height();
+        let stride = self.config.trie_version_stride.max(1);
+        let t = &mut *tables;
+        let records = &t.records;
+        t.versions.retain(|e, _| {
+            versions.contains(e)
+                && records.get(e).map_or(true, |r| {
+                    r.height >= confirmed
+                        || r.height % stride == 0
+                        || r.delta_height == 0
+                        || r.delta_height == self.n()
+                        || r.synced_parent_root.is_some()
+                })
+        });
         for e in &dropped {
             tables.records.remove(e);
         }
@@ -876,7 +965,7 @@ impl StateEngine {
     pub fn view(
         self: &Arc<Self>, epoch: &EpochId,
     ) -> Result<Option<EpochView>> {
-        let Some((record, delta, intermediate)) = self.openable(epoch)? else {
+        let Some((record, tries)) = self.openable(epoch)? else {
             return Ok(None);
         };
         let tries_only = record.snapshot_id == NULL_EPOCH
@@ -888,8 +977,7 @@ impl StateEngine {
             engine: self.clone(),
             epoch: *epoch,
             record,
-            delta,
-            intermediate,
+            tries: tries.map(OnceLock::from).unwrap_or_default(),
             tries_only,
         }))
     }
