@@ -489,77 +489,90 @@ impl SnapshotStore {
         let mut first = true;
         let mut last: Option<WriteBatch> = None;
         let merged = merge_with(&view, leaves, changes, |part| {
-            let t = Instant::now();
-            let mut batch = WriteBatch::default();
-            if first {
-                let pending = if on_base {
-                    Pending {
-                        undo: Some(parent_info.vid),
-                        unrecorded: None,
-                    }
-                } else {
-                    Pending {
-                        undo: None,
-                        unrecorded: Some(vid),
-                    }
-                };
-                batch.put_cf(self.cf(CF_META), META_PENDING, &pending.encode());
-            }
-            for (pos, row) in &part {
-                bytes +=
-                    (pos.len() + row.as_ref().map_or(0, |r| r.len())) as u64;
-                rows_deleted += row.is_none() as u64;
-                rows_written += row.is_some() as u64;
-                if on_base {
-                    let old = capture.take(pos);
-                    // Release builds of this workspace keep debug assertions
-                    // on, so check with a read only under the unit tests.
-                    #[cfg(test)]
-                    assert_eq!(
-                        old,
-                        self.db
-                            .get_pinned_cf(base, pos)
-                            .map_err(db_err)?
-                            .map(|r| r.to_vec()),
-                        "the merge read every row it overwrites"
-                    );
+            let is_root = part.keys().any(|p| p.is_empty());
+            let mut rows = part.into_iter().peekable();
+            while rows.peek().is_some() {
+                let t = Instant::now();
+                let mut batch = WriteBatch::default();
+                if first {
+                    let pending = if on_base {
+                        Pending {
+                            undo: Some(parent_info.vid),
+                            unrecorded: None,
+                        }
+                    } else {
+                        Pending {
+                            undo: None,
+                            unrecorded: Some(vid),
+                        }
+                    };
                     batch.put_cf(
-                        layer,
-                        &layer_key(parent_info.vid, pos),
-                        &layer_value(old.as_deref()),
-                    );
-                    match row {
-                        Some(r) => batch.put_cf(base, pos, r),
-                        None => batch.delete_cf(base, pos),
-                    }
-                } else {
-                    batch.put_cf(
-                        layer,
-                        &layer_key(vid, pos),
-                        &layer_value(row.as_deref()),
+                        self.cf(CF_META),
+                        META_PENDING,
+                        &pending.encode(),
                     );
                 }
+                // A part may hold most of the rows, when the keys share
+                // their first nibble: write it in batches of a bounded
+                // size, each with the undo rows of what it overwrites.
+                for (pos, row) in rows.by_ref().take(UNDO_BATCH) {
+                    bytes += (pos.len() + row.as_ref().map_or(0, |r| r.len()))
+                        as u64;
+                    rows_deleted += row.is_none() as u64;
+                    rows_written += row.is_some() as u64;
+                    if on_base {
+                        let old = capture.take(&pos);
+                        // Release builds of this workspace keep debug
+                        // assertions on, so check with a read only under
+                        // the unit tests.
+                        #[cfg(test)]
+                        assert_eq!(
+                            old,
+                            self.db
+                                .get_pinned_cf(base, &pos)
+                                .map_err(db_err)?
+                                .map(|r| r.to_vec()),
+                            "the merge read every row it overwrites"
+                        );
+                        batch.put_cf(
+                            layer,
+                            &layer_key(parent_info.vid, &pos),
+                            &layer_value(old.as_deref()),
+                        );
+                        match row {
+                            Some(r) => batch.put_cf(base, &pos, &r),
+                            None => batch.delete_cf(base, &pos),
+                        }
+                    } else {
+                        batch.put_cf(
+                            layer,
+                            &layer_key(vid, &pos),
+                            &layer_value(row.as_deref()),
+                        );
+                    }
+                }
+                undo += t.elapsed();
+                if is_root {
+                    // The root's part, the root's row alone, goes in with
+                    // the version record.
+                    last = Some(batch);
+                    break;
+                }
+                let t = Instant::now();
+                {
+                    let mut versions = self.versions.write();
+                    self.db.write(batch).map_err(db_err)?;
+                    if on_base && first {
+                        versions.undoing = Some(parent_info.vid);
+                    }
+                }
+                first = false;
+                write += t.elapsed();
             }
             // The rows the merge read in this part and did not overwrite;
             // the parts are disjoint, so none is needed again (the root's
             // row stays for the last part).
             capture.clear();
-            undo += t.elapsed();
-            if part.keys().any(|p| p.is_empty()) {
-                // The root's part goes in with the version record.
-                last = Some(batch);
-                return Ok(());
-            }
-            let t = Instant::now();
-            {
-                let mut versions = self.versions.write();
-                self.db.write(batch).map_err(db_err)?;
-                if on_base && first {
-                    versions.undoing = Some(parent_info.vid);
-                }
-            }
-            first = false;
-            write += t.elapsed();
             Ok(())
         });
         let (root, stats) = match merged {
