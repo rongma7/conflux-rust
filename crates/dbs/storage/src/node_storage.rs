@@ -9,8 +9,8 @@
 //! run under the node.
 
 use crate::{
-    impls::errors::Result, storage_db::SnapshotInfo, MptKeyValue, StateProof,
-    StorageEngine, StorageRootProof, StorageView, TrieProof,
+    impls::errors::Result, snapshot_info::SnapshotInfo, MptKeyValue,
+    StateProof, StorageEngine, StorageRootProof, StorageView, TrieProof,
 };
 use cfx_types::{AddressWithSpace, Space};
 use malloc_size_of::MallocSizeOfOps;

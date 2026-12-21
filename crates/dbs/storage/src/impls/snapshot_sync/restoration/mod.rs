@@ -3,10 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 pub mod chunk_verifier;
-pub mod full_sync_verifier;
-pub(in super::super::super) mod mpt_slice_verifier;
+mod mpt_slice_verifier;
 mod slice_restore_read_write_path_node;
 
-pub use self::{
-    chunk_verifier::SnapshotChunkVerifier, full_sync_verifier::FullSyncVerifier,
-};
+pub use self::chunk_verifier::SnapshotChunkVerifier;

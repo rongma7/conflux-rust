@@ -131,10 +131,8 @@ impl KeyValueDbTraitTransactional for KvdbRocksdb {
     }
 }
 
-impl DeltaDbTrait for KvdbRocksdb {}
-
 use super::super::{
-    super::storage_db::{delta_db_manager::DeltaDbTrait, key_value_db::*},
+    super::storage_db::key_value_db::*,
     errors::*,
 };
 use kvdb::DBTransaction;

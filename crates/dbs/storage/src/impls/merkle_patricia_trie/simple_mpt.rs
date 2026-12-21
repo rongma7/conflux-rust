@@ -121,12 +121,12 @@ use crate::{
         CompressedPathRaw, MptMerger, TrieProof,
     },
     storage_db::SnapshotMptTraitRead,
-    tests::DumpedMptKvIterator,
+    impls::merkle_patricia_trie::simple_mpt_db::DumpedMptKvIterator,
     utils::access_mode,
 };
 use primitives::{MerkleHash, MERKLE_NULL_NODE};
 
-pub use crate::tests::FakeSnapshotMptDb as SimpleMpt;
+pub use super::simple_mpt_db::SimpleMptDb as SimpleMpt;
 
 #[cfg(test)]
 mod tests {

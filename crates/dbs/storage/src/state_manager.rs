@@ -2,10 +2,6 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-// StateManager is the single entry-point to access State for any epoch.
-// StateManager manages internal mutability and is thread-safe.
-pub use super::impls::state_manager::StateManager;
-
 /// Which version of the state is opened, or committed against. `Empty` is the
 /// empty base: the state before any epoch exists. It is a concept of its own,
 /// not an epoch id that happens to be absent, and how an engine stands for the
@@ -139,28 +135,12 @@ pub struct RecoveryPlan {
     pub recompute_start_height: u64,
 }
 
-/// Which of the two layered opens the engine performs.
-///
-/// At a snapshot boundary the same epoch has two valid three-layer layouts:
-/// its own (what the block header commits to) and its child's (snapshot
-/// shifts up, delta starts empty). ReadOnly assembles the epoch's own
-/// layout; NextEpochBase assembles the child's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OpenMode {
-    /// Read the state of that epoch itself.
-    ReadOnly,
-    /// Open the state of that epoch as the execution base of its child
-    /// epoch. The engine shifts to a new delta MPT here when that epoch sits
-    /// on a snapshot boundary.
-    NextEpochBase,
-}
-
-/// Everything `StateManager::open_state` needs besides the epoch hash.
+/// Everything `StorageEngine::open_state` needs besides the version.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenOptions {
     /// `None` means data from all address spaces are required. Only consulted
-    /// on the read only open, which is the only one with a single MPT
-    /// fallback.
+    /// when an epoch's whole state is served below the openable bound (on an
+    /// archive node), which may cover one space only.
     pub space: Option<Space>,
     /// Fail immediately instead of waiting when the engine has reached its
     /// limit of concurrently opened snapshots.
@@ -186,36 +166,10 @@ impl OpenOptions {
     }
 }
 
-#[derive(Debug)]
-pub struct StateIndex {
-    pub snapshot_epoch_id: EpochId,
-    pub snapshot_merkle_root: MerkleHash,
-    pub intermediate_epoch_id: EpochId,
-    pub intermediate_delta_root: MerkleHash,
-    pub maybe_intermediate_mpt_key_padding: Option<DeltaMptKeyPadding>,
-    pub epoch_id: EpochId,
-    pub delta_mpt_key_padding: DeltaMptKeyPadding,
-    pub maybe_delta_trie_height: Option<u32>,
-    pub maybe_height: Option<u64>,
-}
-
-impl StateIndex {
-    pub fn height_to_delta_height(
-        height: u64, snapshot_epoch_count: u32,
-    ) -> u32 {
-        if height == 0 {
-            0
-        } else {
-            ((height - 1) % (snapshot_epoch_count as u64)) as u32 + 1
-        }
-    }
-}
-
 use crate::{
-    delta_mpt_key::DeltaMptKeyPadding,
     impls::errors::Result,
     state::{Changeset, CommitMeta, StorageView},
 };
 use cfx_types::Space;
-use primitives::{EpochId, MerkleHash, StateRoot};
+use primitives::{EpochId, StateRoot};
 use std::sync::Arc;
