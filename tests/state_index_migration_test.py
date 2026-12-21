@@ -58,11 +58,11 @@ import sqlite3
 
 import rlp
 
-from conflux.config import default_config
+from conflux.config import default_config, state_engine
 from conflux.rpc import RpcClient
 from conflux.utils import encode_hex, priv_to_addr
 from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
-from test_framework.test_framework import ConfluxTestFramework
+from test_framework.test_framework import ConfluxTestFramework, SkipTest
 from test_framework.util import (
     assert_equal,
     connect_nodes,
@@ -215,6 +215,10 @@ class StateIndexMigrationTest(ConfluxTestFramework):
         self.rpc_timewait = 120
 
     def setup_network(self):
+        # The state index and its first-boot rebuild belong to the old engine.
+        if state_engine() != "mpt":
+            raise SkipTest("the state index migration is part of the mpt "
+                           "engine, not of " + state_engine())
         self.add_nodes(self.num_nodes)
         # A reference which never collects: the retention window it would keep
         # reaches below genesis, so every maintenance round returns before

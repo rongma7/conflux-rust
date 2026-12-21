@@ -13,6 +13,7 @@ from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
 from test_framework.util import sync_blocks, connect_nodes, connect_sample_nodes, assert_equal, wait_until
 from test_framework.blocktools import encode_hex_0x
 from conflux.rpc import RpcClient
+from conflux.config import state_engine
 from conflux.utils import sha3 as keccak
 
 CONTRACT_PATH = "contracts/simple_storage.dat"
@@ -347,20 +348,26 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # looks like. The index is gone and the rebuild has to put the landing
         # back into it from the snapshot registry, where the landing period's
         # own layers were never registered, because they were never downloaded.
-        self.log.info("Restarting the full node with its state index removed")
-        self.nodes[full_node_index].stop_node()
-        self.nodes[full_node_index].wait_until_stopped()
-        self._remove_state_index(full_node_index)
-        rebuild_log_offset = self._log_size(full_node_index)
-        self.start_node(full_node_index, None, phase_to_wait=None)
-        for i in range(self.num_nodes - 1):
-            connect_nodes(self.nodes, full_node_index, i)
-        self.nodes[full_node_index].wait_for_phase(["NormalSyncPhase"], wait_time=240)
-        wait_until(lambda: full_node_client.epoch_number("latest_state") == archive_node_client.epoch_number("latest_state"))
-        self._check_index_was_rebuilt(
-            self._read_log(full_node_index, rebuild_log_offset), snapshot_epoch)
-        self._check_synced_landing("after the state index was rebuilt", full_node_client, archive_node_client,
-                                   snapshot_epoch, snapshot_epoch_count, contract_addr, expected_pos0)
+        #
+        # The state index is the old engine's; another engine has no such
+        # upgrade path, so this stage only runs on the old engine.
+        if state_engine() == "mpt":
+            self.log.info("Restarting the full node with its state index removed")
+            self.nodes[full_node_index].stop_node()
+            self.nodes[full_node_index].wait_until_stopped()
+            self._remove_state_index(full_node_index)
+            rebuild_log_offset = self._log_size(full_node_index)
+            self.start_node(full_node_index, None, phase_to_wait=None)
+            for i in range(self.num_nodes - 1):
+                connect_nodes(self.nodes, full_node_index, i)
+            self.nodes[full_node_index].wait_for_phase(["NormalSyncPhase"], wait_time=240)
+            wait_until(lambda: full_node_client.epoch_number("latest_state") == archive_node_client.epoch_number("latest_state"))
+            self._check_index_was_rebuilt(
+                self._read_log(full_node_index, rebuild_log_offset), snapshot_epoch)
+            self._check_synced_landing("after the state index was rebuilt", full_node_client, archive_node_client,
+                                       snapshot_epoch, snapshot_epoch_count, contract_addr, expected_pos0)
+        else:
+            self.log.info("state engine %s: state index rebuild not checked", state_engine())
 
         self.nodes[full_node_index].stop_node()
         self.nodes[full_node_index].wait_until_stopped()

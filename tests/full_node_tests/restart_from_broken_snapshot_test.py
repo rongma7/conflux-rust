@@ -28,6 +28,7 @@ sys.path.insert(1, os.path.dirname(sys.path[0]))
 from test_framework.test_framework import ConfluxTestFramework
 from test_framework.util import sync_blocks, connect_sample_nodes, assert_equal
 from conflux.rpc import RpcClient
+from conflux.config import state_engine
 
 
 SNAPSHOT_EPOCH_COUNT = 100
@@ -187,6 +188,25 @@ class RestartFromBrokenSnapshotTest(ConfluxTestFramework):
         self.log.info("all nodes synced, tip height %d", tip_height)
         assert_equal(client1.epoch_number(), tip_height)
 
+        # The snapshot directories, the recovery path and its log lines below
+        # are the old engine's. Another engine only gets the crash and the end
+        # to end comparison.
+        old_engine = state_engine() == "mpt"
+        if not old_engine:
+            self.log.info(
+                "state engine %s: only the crash and the end to end check run",
+                state_engine(),
+            )
+            self.stop_node(node_index, kill=True)
+            self.nodes[node_index].wait_until_stopped()
+            self.start_node(node_index, phase_to_wait=None)
+            self.nodes[node_index].wait_for_phase(
+                ["NormalSyncPhase"], wait_time=240
+            )
+            self.log.info("node %d back in NormalSyncPhase", node_index)
+            self._check_executed_info(client0, client1, node_index, block_hashes)
+            return
+
         snapshot_heights = self._snapshot_heights_on_disk(
             node_index, client0, tip_height
         )
@@ -242,7 +262,9 @@ class RestartFromBrokenSnapshotTest(ConfluxTestFramework):
         replay = self._check_recompute_start(lines)
         self._check_recovery_flags(lines, replay)
         self._check_no_execution_during_handshake(lines)
+        self._check_executed_info(client0, client1, node_index, block_hashes)
 
+    def _check_executed_info(self, client0, client1, node_index, block_hashes):
         # End to end: the replayed states have to agree with the archive node.
         sync_blocks(self.nodes, timeout=120)
         assert_equal(client1.epoch_number(), client0.epoch_number())

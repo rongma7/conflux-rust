@@ -18,7 +18,7 @@ import os
 
 import eth_utils
 
-from conflux.config import default_config
+from conflux.config import default_config, state_engine
 from conflux.rpc import RpcClient
 from conflux.utils import sha3 as keccak, priv_to_addr
 from test_framework.blocktools import encode_hex_0x
@@ -140,6 +140,14 @@ class StorageShiftBoundaryTest(ConfluxTestFramework):
         self.log.info("snapshot layer first answers at epoch %d",
                       first_snapshot)
         assert_equal(first_snapshot, 2 * n + 1)
+
+        # The file system check below reads the old engine's snapshot
+        # directories; another engine lays its files out differently.
+        if state_engine() != "mpt":
+            self.log.info("state engine %s: snapshot directories not checked",
+                          state_engine())
+            self.log.info("Pass")
+            return
 
         # Same two boundaries seen from the file system: a snapshot is taken at
         # the epoch which the shift promotes, and at no epoch next to it. The
