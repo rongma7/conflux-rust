@@ -131,10 +131,7 @@ impl KeyValueDbTraitTransactional for KvdbRocksdb {
     }
 }
 
-use super::super::{
-    super::storage_db::key_value_db::*,
-    errors::*,
-};
+use crate::{errors::*, key_value_db::*};
 use kvdb::DBTransaction;
 use kvdb_rocksdb::Database;
 use malloc_size_of_derive::MallocSizeOf as MallocSizeOfDerive;

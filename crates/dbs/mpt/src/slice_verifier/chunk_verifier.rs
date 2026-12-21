@@ -165,10 +165,10 @@ impl SnapshotChunkVerifier {
     }
 }
 
-use crate::impls::{
+use crate::{
     errors::*,
     merkle_patricia_trie::{CompressedPathRaw, TrieProof},
-    snapshot_sync::restoration::mpt_slice_verifier::MptSliceVerifier,
+    slice_verifier::mpt_slice_verifier::MptSliceVerifier,
 };
 use primitives::MerkleHash;
 use std::collections::HashMap;

@@ -133,17 +133,15 @@ impl<Mpt: GetRwMpt, Cursor: CursorLoadNodeWrapper<Mpt> + CursorSetIoError>
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{
-            mpt_cursor::{
-                BasicPathNode, CursorLoadNodeWrapper, CursorSetIoError,
-                CursorToRootNode, GetReadMpt, GetRwMpt, PathNodeTrait,
-                ReadWritePathNode, RwPathNodeTrait, TakeMpt,
-            },
-            CompressedPathRaw,
+    errors::*,
+    merkle_patricia_trie::{
+        mpt_cursor::{
+            BasicPathNode, CursorLoadNodeWrapper, CursorSetIoError,
+            CursorToRootNode, GetReadMpt, GetRwMpt, PathNodeTrait,
+            ReadWritePathNode, RwPathNodeTrait, TakeMpt,
         },
+        CompressedPathRaw,
     },
-    storage_db::SnapshotMptNode,
+    snapshot_mpt::SnapshotMptNode,
 };
 use primitives::MerkleHash;

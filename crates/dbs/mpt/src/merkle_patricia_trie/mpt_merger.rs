@@ -174,12 +174,12 @@ impl GetRwMpt for MergeMptsInRequest<'_> {
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{mpt_cursor::*, KVInserter, MptKeyValue},
+    errors::*,
+    merkle_patricia_trie::{
+        mpt_cursor::*, simple_mpt_db::DumpedMptKvIterator, KVInserter,
+        MptKeyValue,
     },
-    storage_db::snapshot_mpt::*,
-    impls::merkle_patricia_trie::simple_mpt_db::DumpedMptKvIterator,
+    snapshot_mpt::*,
 };
 use fallible_iterator::FallibleIterator;
 use primitives::MerkleHash;

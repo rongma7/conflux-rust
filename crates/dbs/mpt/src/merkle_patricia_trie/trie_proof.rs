@@ -410,14 +410,12 @@ impl DerefMut for TrieProofNode {
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{
-            merkle::compute_merkle,
-            walk::{TrieNodeWalkTrait, WalkStop},
-            CompressedPathRaw, CompressedPathTrait, TrieNodeTrait,
-            VanillaChildrenTable, VanillaTrieNode, CHILDREN_COUNT,
-        },
+    errors::*,
+    merkle_patricia_trie::{
+        merkle::compute_merkle,
+        walk::{TrieNodeWalkTrait, WalkStop},
+        CompressedPathRaw, CompressedPathTrait, TrieNodeTrait,
+        VanillaChildrenTable, VanillaTrieNode, CHILDREN_COUNT,
     },
     utils::access_mode,
 };

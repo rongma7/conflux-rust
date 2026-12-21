@@ -142,10 +142,10 @@ impl NodeMerkleProof {
     }
 }
 
-use super::merkle_patricia_trie::TrieProof;
 use crate::delta_mpt_key::{
     delta_mpt_padding, to_delta_mpt_key_bytes, DeltaMptKeyPadding,
 };
+use cfx_mpt::TrieProof;
 use primitives::{
     MptValue, StateRoot, StorageKeyWithSpace, StorageRoot, MERKLE_NULL_NODE,
 };

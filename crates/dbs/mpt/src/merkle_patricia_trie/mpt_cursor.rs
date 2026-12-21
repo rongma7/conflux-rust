@@ -1602,18 +1602,16 @@ pub fn rlp_key_value_len(key_len: u16, value_len: usize) -> u64 {
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{
-            children_table::*,
-            compressed_path::CompressedPathTrait,
-            trie_node::{TrieNodeTrait, VanillaTrieNode},
-            trie_proof::*,
-            walk::*,
-            CompressedPathRaw, CompressedPathRef,
-        },
+    errors::*,
+    merkle_patricia_trie::{
+        children_table::*,
+        compressed_path::CompressedPathTrait,
+        trie_node::{TrieNodeTrait, VanillaTrieNode},
+        trie_proof::*,
+        walk::*,
+        CompressedPathRaw, CompressedPathRef,
     },
-    storage_db::snapshot_mpt::*,
+    snapshot_mpt::*,
     utils::access_mode,
 };
 use primitives::{MerkleHash, MptValue, MERKLE_NULL_NODE};

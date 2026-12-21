@@ -17,7 +17,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use cfx_internal_common::{
     DatabaseDecodable, DatabaseEncodable, EpochExecutionCommitment,
 };
-use cfx_storage::{
+use cfx_ledger_kvdb::{
     KeyValueDbTrait, KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
 };
 use cfx_types::H256;

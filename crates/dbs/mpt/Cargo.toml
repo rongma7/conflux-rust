@@ -1,0 +1,28 @@
+[package]
+description = "Conflux Merkle Patricia trie: the node format, trie proofs, SimpleMpt and the snapshot chunk check"
+homepage = "https://www.confluxnetwork.org"
+license = "GPL-3.0"
+name = "cfx-mpt"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+cfg-if = { workspace = true }
+cfx-db-errors = { workspace = true }
+cfx-types = { workspace = true }
+cfx-util-macros = { workspace = true }
+fallible-iterator = { workspace = true }
+keccak-hash = { workspace = true }
+log = { workspace = true }
+malloc_size_of = { workspace = true }
+malloc_size_of_derive = { workspace = true }
+memoffset = { workspace = true }
+primitives = { workspace = true }
+rlp = { workspace = true }
+rustc-hex = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+
+[dev-dependencies]
+cfx-state-trie = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }

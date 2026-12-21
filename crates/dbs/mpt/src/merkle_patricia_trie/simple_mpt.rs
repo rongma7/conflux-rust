@@ -114,14 +114,14 @@ pub fn simple_mpt_proof(
 }
 
 use crate::{
-    impls::merkle_patricia_trie::{
+    merkle_patricia_trie::{
         mpt_cursor::{BasicPathNode, MptCursor},
+        simple_mpt_db::DumpedMptKvIterator,
         trie_node::TrieNodeTrait,
         walk::GetChildTrait,
         CompressedPathRaw, MptMerger, TrieProof,
     },
-    storage_db::SnapshotMptTraitRead,
-    impls::merkle_patricia_trie::simple_mpt_db::DumpedMptKvIterator,
+    snapshot_mpt::SnapshotMptTraitRead,
     utils::access_mode,
 };
 use primitives::{MerkleHash, MERKLE_NULL_NODE};

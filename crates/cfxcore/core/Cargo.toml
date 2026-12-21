@@ -14,6 +14,8 @@ cfx-bytes = { workspace = true }
 cfx-internal-common = { workspace = true }
 cfx-parameters = { workspace = true }
 cfx-statedb = { workspace = true }
+cfx-ledger-kvdb = { workspace = true }
+cfx-mpt = { workspace = true }
 cfx-storage = { workspace = true }
 cfx-state-engine = { workspace = true }
 cfx-types = { workspace = true }
@@ -112,7 +114,6 @@ cfxcore-pow = { workspace = true }
 cfxcore-errors = { workspace = true}
 
 [dev-dependencies]
-cfx-storage = { workspace = true, features = ["testonly_code"] }
 cfx-vm-types = { workspace = true, features = ["testonly_code"] }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }

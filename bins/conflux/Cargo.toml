@@ -53,7 +53,6 @@ deadlock-detection = ["parking_lot/deadlock_detection"]
 
 jemalloc-global = ["tikv-jemallocator", "malloc_size_of/jemalloc-global"]
 
-u64-mpt-db-key = ["client/u64_mpt_db_key"]
 # According to Rust's feature unification, when a feature is enabled for a dependency in the root package,
 # it will be enabled across all paths depending on that package.
 # (https://doc.rust-lang.org/cargo/reference/features.html#feature-unification)

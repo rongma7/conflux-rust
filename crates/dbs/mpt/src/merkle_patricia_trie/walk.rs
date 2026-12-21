@@ -3,8 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    super::super::utils::access_mode, compressed_path::*,
-    trie_node::TrieNodeTrait,
+    super::utils::access_mode, compressed_path::*, trie_node::TrieNodeTrait,
 };
 use std::cmp::min;
 

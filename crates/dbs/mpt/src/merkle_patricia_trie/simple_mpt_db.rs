@@ -95,9 +95,7 @@ impl SimpleMptDb {
     }
 }
 
-struct SimpleMptDbIter<'a>(
-    btree_map::Range<'a, Vec<u8>, SnapshotMptNode>,
-);
+struct SimpleMptDbIter<'a>(btree_map::Range<'a, Vec<u8>, SnapshotMptNode>);
 
 impl SnapshotMptTraitRead for SimpleMptDb {
     fn get_merkle_root(&self) -> MerkleHash { unimplemented!() }
@@ -217,11 +215,10 @@ impl FallibleIterator for DumpedMptKvFallibleIterator {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impls::merkle_patricia_trie::MptMerger;
+    use crate::merkle_patricia_trie::MptMerger;
     use primitives::MERKLE_NULL_NODE;
     use rand::{seq::SliceRandom, Rng, SeedableRng};
     use rand_chacha::ChaChaRng;
@@ -230,17 +227,17 @@ mod tests {
 
     fn get_rng_for_test() -> ChaChaRng { ChaChaRng::from_seed([123; 32]) }
 
-fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
+    fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
         let mut rng = get_rng_for_test();
-    
+
         let mut keys_num: Vec<u64> = Default::default();
-    
+
         for _i in 0..number_of_keys {
             keys_num.push(rng.random());
         }
-    
+
         keys_num.sort();
-    
+
         let mut keys = vec![];
         let mut last_key = keys_num[0];
         for key in &keys_num[1..number_of_keys] {
@@ -249,7 +246,7 @@ fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
             }
             last_key = *key;
         }
-    
+
         keys.shuffle(&mut rng);
         keys
     }
@@ -278,9 +275,10 @@ fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
         assert_eq!(expected, snapshot_merkle_root);
 
         empty_snapshot_mpt.reset(/* in_place_mode */ true);
-        let snapshot_merkle_root = MptMerger::new(None, &mut empty_snapshot_mpt)
-            .merge(&mpt_kv_iter)
-            .unwrap();
+        let snapshot_merkle_root =
+            MptMerger::new(None, &mut empty_snapshot_mpt)
+                .merge(&mpt_kv_iter)
+                .unwrap();
         assert_eq!(expected, snapshot_merkle_root);
         assert_eq!(empty_snapshot_mpt.db.len(), new_snapshot_mpt.db.len());
     }
@@ -304,7 +302,6 @@ fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
             assert_snapshot_mpt_formation(&mpt_kv_iter);
         }
     }
-
 
     #[test]
     fn test_delete_all() {
@@ -379,16 +376,14 @@ fn generate_keys(number_of_keys: usize) -> Vec<Vec<u8>> {
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{
-            CompressedPathRaw, CompressedPathTrait, KVInserter, MptKeyValue,
-        },
+    errors::*,
+    merkle_patricia_trie::{
+        CompressedPathRaw, CompressedPathTrait, KVInserter, MptKeyValue,
     },
-    storage_db::{
-        snapshot_mpt::CHECK_LOADED_SNAPSHOT_MPT_NODE, SnapshotMptIteraterTrait,
-        SnapshotMptNode, SnapshotMptTraitRead, SnapshotMptTraitReadAndIterate,
-        SnapshotMptTraitRw,
+    snapshot_mpt::{
+        SnapshotMptIteraterTrait, SnapshotMptNode, SnapshotMptTraitRead,
+        SnapshotMptTraitReadAndIterate, SnapshotMptTraitRw,
+        CHECK_LOADED_SNAPSHOT_MPT_NODE,
     },
 };
 use fallible_iterator::FallibleIterator;

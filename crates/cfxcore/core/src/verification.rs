@@ -12,11 +12,11 @@ use cfx_executor::{
     machine::Machine,
     spec::TransitionsEpochHeight,
 };
-use cfx_parameters::{block::*, consensus_internal::ELASTICITY_MULTIPLIER};
-use cfx_storage::{
+use cfx_mpt::{
     into_simple_mpt_key, make_simple_mpt, simple_mpt_merkle_root,
     simple_mpt_proof, SimpleMpt, TrieProof,
 };
+use cfx_parameters::{block::*, consensus_internal::ELASTICITY_MULTIPLIER};
 use cfx_types::{
     address_util::AddressUtil, AllChainID, BigEndianHash, Space, SpaceMap,
     H256, U256,
@@ -1070,7 +1070,7 @@ impl<'a> VerifyTxMode<'a> {
 #[cfg(test)]
 mod tests {
     use crate::verification::EpochReceiptProof;
-    use cfx_storage::{
+    use cfx_mpt::{
         CompressedPathRaw, TrieProof, TrieProofNode, VanillaChildrenTable,
     };
 

@@ -1,0 +1,22 @@
+[package]
+description = "Conflux block database key-value stores: RocksDB and SQLite"
+homepage = "https://www.confluxnetwork.org"
+license = "GPL-3.0"
+name = "cfx-ledger-kvdb"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+cfx-db-errors = { workspace = true }
+cfx-util-macros = { workspace = true }
+fallible-iterator = { workspace = true }
+kvdb = { workspace = true }
+kvdb-rocksdb = { workspace = true }
+log = { workspace = true }
+malloc_size_of = { workspace = true }
+malloc_size_of_derive = { workspace = true }
+parking_lot = { workspace = true }
+random-crash = { workspace = true }
+sqlite = { workspace = true }
+sqlite3-sys = { workspace = true }
+strfmt = { workspace = true }

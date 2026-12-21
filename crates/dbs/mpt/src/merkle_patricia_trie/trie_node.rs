@@ -442,7 +442,7 @@ where ChildrenTableItem<NodeRefT>: DefaultChildrenItem<NodeRefT>
 }
 
 use super::{
-    super::super::utils::WrappedCreateFrom,
+    super::utils::WrappedCreateFrom,
     children_table::*,
     compressed_path::*,
     merkle::{compute_merkle, compute_node_merkle, MaybeMerkleTableRef},

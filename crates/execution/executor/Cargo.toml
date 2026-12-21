@@ -48,7 +48,6 @@ revm-precompile = { workspace = true }
 
 [dev-dependencies]
 cfx-statedb = { workspace = true, features = ["testonly_code"]}
-cfx-storage = { workspace = true, features = ["testonly_code"]}
 cfx-vm-types = { workspace = true, features = ["testonly_code"]}
 
 [features]

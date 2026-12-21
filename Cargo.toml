@@ -18,6 +18,8 @@ members = [
     "crates/cfx_store",
     "crates/dbs/db",
     "crates/dbs/kvdb-rocksdb",
+    "crates/dbs/ledger-kvdb",
+    "crates/dbs/mpt",
     "crates/dbs/db-errors",
     "crates/network",
     "crates/primitives",
@@ -162,6 +164,8 @@ cfx-statedb = { path = "./crates/dbs/statedb" }
 cfx-storage = { path = "./crates/dbs/storage" }
 cfx-state-trie = { path = "./crates/dbs/state-trie" }
 cfx-state-engine = { path = "./crates/dbs/state-engine" }
+cfx-ledger-kvdb = { path = "./crates/dbs/ledger-kvdb" }
+cfx-mpt = { path = "./crates/dbs/mpt" }
 storage2-flat = { path = "./crates/dbs/storage2-flat" }
 kvdb-rocksdb = { path = "./crates/dbs/kvdb-rocksdb" }
 cfx-addr = { path = "./crates/cfx_addr" }

@@ -52,42 +52,7 @@ pub trait MaybeInPlaceByteArrayMemoryManagerTrait: Drop {
     }
 
     fn get_size(&self) -> usize;
-    fn set_size(&mut self, size: usize);
-    fn get_in_place_byte_array(&self) -> &MaybeInPlaceByteArray;
     fn get_in_place_byte_array_mut(&mut self) -> &mut MaybeInPlaceByteArray;
-
-    /// Unsafe because the destination may not be empty.
-    unsafe fn move_byte_array_dest_unchecked(
-        &mut self, free_dest: &mut MaybeInPlaceByteArray,
-    ) {
-        self.set_size(0);
-
-        std::ptr::copy_nonoverlapping(
-            self.get_in_place_byte_array(),
-            free_dest,
-            1,
-        );
-    }
-
-    fn move_to<T: MaybeInPlaceByteArrayMemoryManagerTrait>(
-        &mut self, dest: &mut T,
-    ) {
-        let size = self.get_size();
-
-        // Safe because the dest size is set right later.
-        unsafe {
-            dest.drop_value();
-            dest.set_size(size);
-        }
-        if size != 0 {
-            // Safe because the old content in destination is already freed.
-            unsafe {
-                self.move_byte_array_dest_unchecked(
-                    dest.get_in_place_byte_array_mut(),
-                );
-            }
-        }
-    }
 }
 
 #[derive(Default, Clone)]
@@ -281,17 +246,6 @@ impl<
 {
     fn get_size(&self) -> usize {
         SizeFieldGetterSetter::get(SizeFieldOffsetAccessor::get(self))
-    }
-
-    fn set_size(&mut self, size: usize) {
-        SizeFieldGetterSetter::set(
-            SizeFieldOffsetAccessor::get_mut(self),
-            size,
-        );
-    }
-
-    fn get_in_place_byte_array(&self) -> &MaybeInPlaceByteArray {
-        ByteArrayOffsetAccessor::get(self)
     }
 
     fn get_in_place_byte_array_mut(&mut self) -> &mut MaybeInPlaceByteArray {

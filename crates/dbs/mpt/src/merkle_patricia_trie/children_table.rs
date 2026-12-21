@@ -910,7 +910,7 @@ impl<NodeRefT: NodeRefTrait> Decodable for ChildrenTable<NodeRefT> {
 }
 
 use super::{
-    super::super::utils::WrappedCreateFrom,
+    super::utils::WrappedCreateFrom,
     merkle::{ChildrenMerkleTable, MaybeMerkleTable},
 };
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};

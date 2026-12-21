@@ -136,11 +136,9 @@ impl StateProof {
     }
 }
 
-use crate::{
-    delta_mpt_key::{
-        delta_mpt_padding, to_delta_mpt_key_bytes, DeltaMptKeyPadding,
-    },
-    impls::merkle_patricia_trie::TrieProof,
+use crate::delta_mpt_key::{
+    delta_mpt_padding, to_delta_mpt_key_bytes, DeltaMptKeyPadding,
 };
+use cfx_mpt::TrieProof;
 use primitives::{MptValue, StateRoot, StorageKeyWithSpace, MERKLE_NULL_NODE};
 use rlp_derive::{RlpDecodable, RlpEncodable};

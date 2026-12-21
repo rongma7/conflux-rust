@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check what the rest of the tree imports from cfx-storage.
 
-The export surface of cfx-storage is a whitelist: the interface items and
-the construction configuration they are built from, plus five exceptions that
-are named one by one. This script collects every `cfx_storage::` path used
+The export surface of cfx-storage is a whitelist: the interface items, plus
+the exceptions that are named one by one. (SimpleMpt and the block
+database's key-value stores live in cfx-mpt and cfx-ledger-kvdb.) This script collects every `cfx_storage::` path used
 outside the crate itself and sorts each one into
 
   * allowed   -- a whitelist item or a named exception,
@@ -28,12 +28,10 @@ import sys
 
 STORAGE_CRATE = os.path.join("crates", "dbs", "storage")
 
-# `crates/cfxcore/core/benchmark/storage` is not a workspace member and does
-# not build on master either, so it is reported apart and never counted.
-UNCOUNTED = [os.path.join("crates", "cfxcore", "core", "benchmark")]
+# Paths reported apart and never counted.
+UNCOUNTED = []
 
-# The ten interface items, then the construction configuration they are built
-# from. Everything in this set is allowed unconditionally.
+# The interface items. Everything in this set is allowed unconditionally.
 WHITELIST = {
     # the interface proper
     "StorageView",
@@ -46,52 +44,39 @@ WHITELIST = {
     # the recovery handshake types, which appear on StorageEngine's signature
     "ConsensusRecoveryView",
     "RecoveryPlan",
-    # the construction configuration
-    "StorageConfiguration",
-    "ConsensusParam",
-    "ProvideExtraSnapshotSyncConfig",
-    "storage_dir",
-    "defaults::DEFAULT_DEBUG_SNAPSHOT_CHECKER_THREADS",
-    "defaults::DEFAULT_DELTA_MPTS_CACHE_RECENT_LFU_FACTOR",
-    "defaults::DEFAULT_DELTA_MPTS_CACHE_SIZE",
-    "defaults::DEFAULT_DELTA_MPTS_CACHE_START_SIZE",
-    "defaults::DEFAULT_DELTA_MPTS_SLAB_IDLE_SIZE",
-    "defaults::DEFAULT_MAX_OPEN_MPT",
-    "defaults::DEFAULT_MAX_OPEN_SNAPSHOTS",
-    "defaults::MAX_CACHED_TRIE_NODES_R_LFU_COUNTER",
+    # what the node asks of an engine beyond execution
+    "NodeStorage",
+    "NodeStorage::heap_size",
+    "ProvableState",
+    "ExportableState",
+    "SnapshotKvChunk",
+    "SnapshotManifestSlice",
+    "SnapshotRestore",
+    "defaults::DEFAULT_EXECUTION_PREFETCH_THREADS",
 }
 
-# The five exceptions, each with the symbols it covers.
+# The exceptions, each with the symbols it covers.
 EXCEPTIONS = {
-    "1. proof data types (6.3)": {
+    "1. proof data types, and the trie types they are made of": {
         "TrieProof",
         "TrieProofNode",
         "StateProof",
         "NodeMerkleProof",
         "StorageRootProof",
+        "CompressedPathRaw",
+        "VanillaChildrenTable",
+        "MptKeyValue",
     },
-    "2. the simple_mpt algorithm family (6.2)": {
-        "SimpleMpt",
-        "into_simple_mpt_key",
-        "make_simple_mpt",
-        "simple_mpt_merkle_root",
-        "simple_mpt_proof",
-    },
-    "3. the concrete engine type and its adapter entry points (chapter 5)": {
-        "StorageManager",
-        "StorageState",
-        "StateExport",
-        "FullSyncVerifier",
-        "SnapshotDbManagerSqlite",
+    "2. the snapshot sync vocabulary": {
         "SnapshotInfo",
         "SnapshotKeptToProvideSyncStatus",
-        "DeltaMptIterator",
+        "SnapshotChunkVerifier",
     },
-    "4. the delta MPT key prefix type and its derivation (4.2)": {
+    "3. the delta MPT key prefix type and its derivation": {
         "DeltaMptKeyPadding",
         "delta_mpt_padding",
     },
-    "5. the engine's own error type (4.1)": {
+    "4. the engine's own error type": {
         "Error",
         "Result",
     },
@@ -99,19 +84,9 @@ EXCEPTIONS = {
 
 # Still exported, with the task that removes each one.
 PENDING = {
-    "KeyValueDbTrait": "6.1 ledger key value library, task A6",
-    "KeyValueDbTraitRead": "6.1 ledger key value library, task A6",
-    "KvdbRocksdb": "6.1 ledger key value library, task A6",
-    "KvdbSqlite": "6.1 ledger key value library, task A6",
-    "KvdbSqliteStatements": "6.1 ledger key value library, task A6",
-    "MptKeyValue": "6.4 move to a common crate",
-    "utils::access_mode": "6.4 moves out with StateDb",
-    "utils::to_key_prefix_iter_upper_bound": "6.4 moves out with StateDb",
-    "utils::guarded_value::*": "6.4 moves to a general utility crate",
-    "defaults::DEFAULT_EXECUTION_PREFETCH_THREADS": "6.4 moves out",
-    "CompressedPathRaw": "appendix C A8, verification.rs tests",
-    "VanillaChildrenTable": "appendix C A8, verification.rs tests",
-    "tests::new_state_manager_for_unit_test": "appendix C A8, test helpers",
+    "utils::access_mode": "moves out with StateDb",
+    "utils::to_key_prefix_iter_upper_bound": "moves out with StateDb",
+    "utils::guarded_value::*": "moves to a general utility crate",
 }
 
 USE_RE = re.compile(r"\buse\s+cfx_storage\s*::")

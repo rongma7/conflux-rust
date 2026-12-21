@@ -32,14 +32,14 @@ pub struct SubtreeMerkleWithSize {
 // TODO: The key for SnapshotMpt should be changed to something else because
 // TODO: we'd like to use a multi-version snapshot db to manage multiple
 // TODO: snapshots.
-pub(crate) trait SnapshotMptTraitRead: AsSnapshotMptTraitRead {
+pub trait SnapshotMptTraitRead: AsSnapshotMptTraitRead {
     fn get_merkle_root(&self) -> MerkleHash;
     fn load_node(
         &mut self, path: &dyn CompressedPathTrait,
     ) -> Result<Option<SnapshotMptNode>>;
 }
 
-pub(crate) trait AsSnapshotMptTraitRead {
+pub trait AsSnapshotMptTraitRead {
     fn as_readonly(&mut self) -> &mut dyn SnapshotMptTraitRead;
 }
 
@@ -47,17 +47,13 @@ impl<T: SnapshotMptTraitRead> AsSnapshotMptTraitRead for T {
     fn as_readonly(&mut self) -> &mut dyn SnapshotMptTraitRead { self }
 }
 
-pub(crate) trait SnapshotMptTraitReadAndIterate:
-    SnapshotMptTraitRead
-{
+pub trait SnapshotMptTraitReadAndIterate: SnapshotMptTraitRead {
     fn iterate_subtree_trie_nodes_without_root(
         &mut self, path: &dyn CompressedPathTrait,
     ) -> Result<Box<dyn SnapshotMptIteraterTrait + '_>>;
 }
 
-pub(crate) trait SnapshotMptTraitRw:
-    SnapshotMptTraitReadAndIterate
-{
+pub trait SnapshotMptTraitRw: SnapshotMptTraitReadAndIterate {
     fn delete_node(&mut self, path: &dyn CompressedPathTrait) -> Result<()>;
     fn write_node(
         &mut self, path: &dyn CompressedPathTrait, trie_node: &SnapshotMptNode,
@@ -68,7 +64,7 @@ pub(crate) trait SnapshotMptTraitRw:
 // TODO: save-as mode, because MptMerger always access nodes in snapshot mpt in
 // TODO: increasing order. we need to make special generalization for MptMerger
 // TODO: to take SnapshotMptIteraterTrait as input.
-pub(crate) trait SnapshotMptIteraterTrait:
+pub trait SnapshotMptIteraterTrait:
     FallibleIterator<Item = (CompressedPathRaw, SnapshotMptNode), Error = Error>
 {
 }
@@ -239,7 +235,7 @@ impl DefaultChildrenItem<SubtreeMerkleWithSize>
     }
 }
 
-use super::super::impls::{
+use crate::{
     errors::*,
     merkle_patricia_trie::{
         merkle::{compute_node_merkle, MaybeMerkleTable},

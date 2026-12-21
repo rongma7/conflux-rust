@@ -342,12 +342,10 @@ impl GetRwMpt for SliceMptRebuilder {
 }
 
 use crate::{
-    impls::{
-        errors::*,
-        merkle_patricia_trie::{mpt_cursor::*, walk::GetChildTrait, *},
-        snapshot_sync::restoration::slice_restore_read_write_path_node::SliceVerifyReadWritePathNode,
-    },
-    storage_db::snapshot_mpt::*,
+    errors::*,
+    merkle_patricia_trie::{mpt_cursor::*, walk::GetChildTrait, *},
+    slice_verifier::slice_restore_read_write_path_node::SliceVerifyReadWritePathNode,
+    snapshot_mpt::*,
     utils::access_mode,
 };
 use primitives::MerkleHash;
