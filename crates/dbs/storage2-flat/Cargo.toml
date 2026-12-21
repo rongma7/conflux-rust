@@ -9,7 +9,7 @@ edition = "2021"
 # The flat store is used without LVMT (`default-features = false`), so the
 # AMT and elliptic curve libraries are not built for it.
 [dependencies]
-cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "a014e44", default-features = false }
+cfx-storage2 = { git = "https://github.com/Conflux-Chain/cfx-storage2.git", rev = "6f7b37c", default-features = false }
 ethereum-types = "0.9"
 parking_lot = { workspace = true }
 log = { workspace = true }
