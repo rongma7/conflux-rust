@@ -204,6 +204,9 @@ fn meta_key(id: &H256) -> Vec<u8> {
     k
 }
 
+/// The memtables of all columns together, by default.
+pub const DEFAULT_WRITE_BUFFERS: usize = 256 << 20;
+
 fn cf_options(cache: &Cache) -> Options {
     let mut bb = BlockBasedOptions::default();
     bb.set_block_cache(cache);
@@ -211,7 +214,7 @@ fn cf_options(cache: &Cache) -> Options {
     bb.set_cache_index_and_filter_blocks(true);
     let mut cf = Options::default();
     cf.set_block_based_table_factory(&bb);
-    cf.set_write_buffer_size(128 << 20);
+    cf.set_write_buffer_size(64 << 20);
     cf.set_max_write_buffer_number(4);
     cf.set_target_file_size_base(64 << 20);
     // Hashes do not compress; positions are prefix-compressed by the block
@@ -222,7 +225,17 @@ fn cf_options(cache: &Cache) -> Options {
 
 impl SnapshotStore {
     pub fn open(path: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_with_write_buffers(path, cache_bytes, DEFAULT_WRITE_BUFFERS)
+    }
+
+    /// Like [`SnapshotStore::open`], the memtables of all columns together
+    /// held to about `write_buffer_bytes` (RocksDB flushes the largest when
+    /// they pass it).
+    pub fn open_with_write_buffers(
+        path: &Path, cache_bytes: usize, write_buffer_bytes: usize,
+    ) -> Result<Self> {
         let mut opts = Options::default();
+        opts.set_db_write_buffer_size(write_buffer_bytes);
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
         opts.set_max_background_jobs(4);

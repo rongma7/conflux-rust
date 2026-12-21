@@ -56,6 +56,8 @@ pub struct EngineConfig {
     pub trie_version_stride: u64,
     /// Block cache of the snapshot node table.
     pub snapshot_cache_bytes: usize,
+    /// The memtables of the snapshot node table, all columns together.
+    pub snapshot_write_buffer_bytes: usize,
     /// Never raise the history floor of the flat store: the state of every
     /// confirmed epoch stays readable through it.
     pub archive: bool,
@@ -121,6 +123,7 @@ impl EngineConfig {
             additional_maintained_snapshot_count: 1,
             trie_version_stride: 500,
             snapshot_cache_bytes: 256 << 20,
+            snapshot_write_buffer_bytes: 256 << 20,
             archive: false,
             full_state_start_height: None,
             full_state_space: None,
@@ -212,9 +215,10 @@ impl StateEngine {
         if let Some(changes) = config.flat_confirm_changes {
             flat = flat.with_confirm_limits(ConfirmLimits { changes });
         }
-        let snapshots = SnapshotStore::open(
+        let snapshots = SnapshotStore::open_with_write_buffers(
             &config.path.join("snapshot"),
             config.snapshot_cache_bytes,
+            config.snapshot_write_buffer_bytes,
         )
         .map_err(err)?;
         if snapshots.version_ids().is_empty() {
