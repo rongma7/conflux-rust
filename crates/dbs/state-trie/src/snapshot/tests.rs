@@ -402,3 +402,126 @@ fn store_keeps_versions_across_merges_forks_and_drops() {
         }
     }
 }
+
+/// Leaves that fail from the `n`th read on, to cut a merge short.
+struct FailingLeaves<'a> {
+    inner: MapLeaves<'a>,
+    left: std::sync::atomic::AtomicI64,
+}
+
+impl LeafSource for FailingLeaves<'_> {
+    fn leaf_under(&self, pos: &[u8]) -> Result<(Vec<u8>, Box<[u8]>)> {
+        use std::sync::atomic::Ordering;
+        if self.left.fetch_sub(1, Ordering::SeqCst) <= 0 {
+            return Err("cut".into());
+        }
+        self.inner.leaf_under(pos)
+    }
+}
+
+/// A merge that fails halfway, on the base or not, changes no version:
+/// while the store stays open (its rows taken back out at once, or left as
+/// a crash would leave them) and once it is opened again; and it leaves no
+/// rows behind.
+#[test]
+fn a_cut_merge_changes_no_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Lcg(57);
+    let (mut cut, mut cut_on_base, mut cut_fork) = (0, 0, 0);
+    for trial in 0..12u64 {
+        let leave = trial % 2 == 1;
+        let path = dir.path().join(format!("t{}", trial));
+        let mut store = SnapshotStore::open(&path, 8 << 20).unwrap();
+        store
+            .leave_cut_merges
+            .store(leave, std::sync::atomic::Ordering::Relaxed);
+        let mut maps: BTreeMap<H256, Map> = BTreeMap::new();
+        let genesis = random_map(&mut r, 400);
+        {
+            let mut w = store.bulk_writer().unwrap();
+            let mut b =
+                Builder::new(|pos: &[u8], row: Vec<u8>| w.put(pos, row));
+            for (k, v) in &genesis {
+                b.push(k, v.clone().into_boxed_slice()).unwrap();
+            }
+            let parts = b.finish().unwrap();
+            drop(w);
+            store.finish_bulk(id(1), parts).unwrap();
+        }
+        maps.insert(id(1), genesis);
+        let mut next_id = 2u64;
+        for _ in 0..25 {
+            let live: Vec<H256> = maps.keys().copied().collect();
+            if r.below(6) == 0 && live.len() > 1 {
+                let victim = live[r.below(live.len() as u32) as usize];
+                store.drop_version(&victim).unwrap();
+                maps.remove(&victim);
+                continue;
+            }
+            // Half on the base, half forks off another version if any.
+            let base = store.base().unwrap();
+            let others: Vec<H256> =
+                live.iter().copied().filter(|v| *v != base).collect();
+            let parent = if r.below(2) == 0 && !others.is_empty() {
+                others[r.below(others.len() as u32) as usize]
+            } else {
+                base
+            };
+            let pmap = maps[&parent].clone();
+            let n = 20 + r.below(80) as usize;
+            let changes = random_changes(&mut r, &pmap, n);
+            // Cut about half of the merges, at a random leaf read.
+            let left = match r.below(2) {
+                0 => i64::MAX,
+                _ => r.below(16) as i64,
+            };
+            let leaves = FailingLeaves {
+                inner: MapLeaves(&pmap),
+                left: left.into(),
+            };
+            match store.merge(&parent, id(next_id), &changes, &leaves) {
+                Ok(report) => {
+                    let mut m = pmap;
+                    apply_to_map(&mut m, &changes);
+                    assert_eq!(report.root, trie_root(&m));
+                    maps.insert(id(next_id), m);
+                    next_id += 1;
+                }
+                Err(_) => {
+                    cut += 1;
+                    check_store(&store, &maps, &mut r);
+                    if leave {
+                        match store.leftovers().1 {
+                            Some((true, false)) => cut_on_base += 1,
+                            Some((false, true)) => cut_fork += 1,
+                            None => {}
+                            other => panic!("pending record {:?}", other),
+                        }
+                        drop(store);
+                        store = SnapshotStore::open(&path, 8 << 20).unwrap();
+                        store
+                            .leave_cut_merges
+                            .store(leave, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            check_store(&store, &maps, &mut r);
+            let (vids, pending) = store.leftovers();
+            assert!(pending.is_none(), "a merge record is left");
+            assert!(
+                vids.is_subset(&store.layer_vids()),
+                "layer rows of versions that are not layers: {:?} vs {:?}",
+                vids,
+                store.layer_vids()
+            );
+        }
+    }
+    // Left as a crash leaves them, with rows written: on the base and not.
+    assert!(
+        cut > 20 && cut_on_base > 5 && cut_fork > 5,
+        "cut {} merges, {} on the base, {} forks, after writing rows",
+        cut,
+        cut_on_base,
+        cut_fork
+    );
+}

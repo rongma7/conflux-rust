@@ -25,7 +25,7 @@
 //! atomically: the row changes and the new version table go in together
 //! under the table's write lock.
 
-use super::{merge::merge, LeafSource, Result, RootParts, Row, RowSource};
+use super::{merge::merge_with, LeafSource, Result, RootParts, Row, RowSource};
 use cfx_types::H256;
 use parking_lot::{Mutex, RwLock};
 use primitives::MerkleHash;
@@ -45,6 +45,55 @@ const CF_LAYER: &str = "layer";
 const CF_META: &str = "meta";
 const META_BASE: &[u8] = b"base";
 const META_VERSION: u8 = b'v';
+/// A change of the rows under way, written in several batches: see
+/// [`Pending`].
+const META_PENDING: &[u8] = b"pending";
+
+/// What to take back out of a change of the rows that did not finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pending {
+    /// The version number whose layer holds the old rows of the base the
+    /// change overwrote so far (the base's own number).
+    undo: Option<u32>,
+    /// A version number not recorded yet whose layer the change wrote.
+    unrecorded: Option<u32>,
+}
+
+impl Pending {
+    fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(10);
+        for x in [self.undo, self.unrecorded] {
+            match x {
+                None => v.extend_from_slice(&[0; 5]),
+                Some(n) => {
+                    v.push(1);
+                    v.extend_from_slice(&n.to_be_bytes());
+                }
+            }
+        }
+        v
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        let bad = || "corrupt pending change record".to_string();
+        let field = |at: usize| -> Result<Option<u32>> {
+            let f = b.get(at..at + 5).ok_or_else(bad)?;
+            Ok((f[0] != 0)
+                .then(|| u32::from_be_bytes(f[1..].try_into().unwrap())))
+        };
+        Ok(Pending {
+            undo: field(0)?,
+            unrecorded: field(5)?,
+        })
+    }
+}
+
+/// Entries of an undo layer put back per write batch when undoing a cut
+/// change. Small under the unit tests, to cross batches.
+#[cfg(not(test))]
+const UNDO_BATCH: usize = 1 << 15;
+#[cfg(test)]
+const UNDO_BATCH: usize = 3;
 
 fn db_err(e: rocksdb::Error) -> String { format!("snapshot store: {}", e) }
 
@@ -52,12 +101,19 @@ pub struct SnapshotStore {
     db: DB,
     versions: RwLock<Versions>,
     writer: Mutex<()>,
+    /// Leave the rows of a failed merge as a crash would.
+    #[cfg(test)]
+    pub(super) leave_cut_merges: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Default)]
 struct Versions {
     map: HashMap<H256, VersionInfo>,
     base: Option<H256>,
+    /// While a merge on the base writes its rows: the base's version number,
+    /// whose layer holds the rows the merge overwrote so far. Reads at the
+    /// base look there first.
+    undoing: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +230,7 @@ impl SnapshotStore {
             ColumnFamilyDescriptor::new(CF_META, Options::default()),
         ];
         let db = DB::open_cf_descriptors(&opts, path, cfds).map_err(db_err)?;
+        Self::finish_cut_merge(&db)?;
         let mut versions = Versions::default();
         {
             let meta = db.cf_handle(CF_META).unwrap();
@@ -193,7 +250,60 @@ impl SnapshotStore {
             db,
             versions: RwLock::new(versions),
             writer: Mutex::new(()),
+            #[cfg(test)]
+            leave_cut_merges: Default::default(),
         })
+    }
+
+    /// Take back out the rows of a change that did not finish (see
+    /// [`Pending`]): put back the rows of the base it overwrote from the
+    /// undo layer, and drop the layer of the version it did not record.
+    fn finish_cut_merge(db: &DB) -> Result<()> {
+        let meta = db.cf_handle(CF_META).unwrap();
+        let Some(record) = db.get_cf(meta, META_PENDING).map_err(db_err)?
+        else {
+            return Ok(());
+        };
+        let pending = Pending::decode(&record)?;
+        let (base, layer) = (
+            db.cf_handle(CF_BASE).unwrap(),
+            db.cf_handle(CF_LAYER).unwrap(),
+        );
+        if let Some(undo) = pending.undo {
+            // In batches; an undo entry stays until its row is back, so
+            // this can be cut short too and run again.
+            let prefix = undo.to_be_bytes();
+            loop {
+                let mut batch = WriteBatch::default();
+                let mode = IteratorMode::From(&prefix, Direction::Forward);
+                for item in db.iterator_cf(layer, mode).take(UNDO_BATCH) {
+                    let (k, v) = item.map_err(db_err)?;
+                    if !k.starts_with(&prefix) {
+                        break;
+                    }
+                    match v[0] {
+                        0 => batch.delete_cf(base, &k[4..]),
+                        _ => batch.put_cf(base, &k[4..], &v[1..]),
+                    }
+                    batch.delete_cf(layer, &k);
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                db.write(batch).map_err(db_err)?;
+            }
+        }
+        let mut batch = WriteBatch::default();
+        if let Some(vid) = pending.unrecorded {
+            batch.delete_range_cf(
+                layer,
+                &vid.to_be_bytes(),
+                &(vid + 1).to_be_bytes(),
+            );
+        }
+        batch.delete_cf(meta, META_PENDING);
+        db.write(batch).map_err(db_err)?;
+        Ok(())
     }
 
     fn cf(&self, name: &str) -> &ColumnFamily {
@@ -244,6 +354,19 @@ impl SnapshotStore {
                 return row.map(Row::decode).transpose();
             }
             v = &versions.map[&link];
+        }
+        if versions.undoing == Some(v.vid) {
+            if let Some(entry) = self
+                .db
+                .get_pinned_cf(self.cf(CF_LAYER), &layer_key(v.vid, pos))
+                .map_err(db_err)?
+            {
+                let row = (entry[0] != 0).then(|| &entry[1..]);
+                if let Some(c) = capture {
+                    c.put(pos, row);
+                }
+                return row.map(Row::decode).transpose();
+            }
         }
         let row = self
             .db
@@ -303,15 +426,33 @@ impl SnapshotStore {
 
     /// Make version `id` from `parent` and `changes` (sorted plain keys,
     /// `None` deletes). `leaves` reads `parent`'s key-value pairs.
+    ///
+    /// The rows are written as the merge produces them, one subtree of the
+    /// root at a time, each in its own write batch, so a merge holds the rows
+    /// of one subtree in memory, not all of them. Until the last batch, which
+    /// records the version, nobody reads them:
+    /// - on the base, each batch also stores the rows it overwrites in the
+    ///   parent's layer (its undo layer), which the base's reads look in first
+    ///   meanwhile (`Versions::undoing`);
+    /// - elsewhere they go to the layer of a version number nobody reads.
+    ///
+    /// A merge cut short leaves a record (`META_PENDING`) by which
+    /// [`SnapshotStore::open`] takes its rows back out.
     pub fn merge<L: LeafSource>(
         &self, parent: &H256, id: H256,
         changes: &[(Vec<u8>, Option<Box<[u8]>>)], leaves: &L,
     ) -> Result<MergeReport> {
         let _w = self.writer.lock();
-        if self.versions.read().map.contains_key(&id) {
+        let current = self.versions.read().clone();
+        if current.map.contains_key(&id) {
             return Err(format!("snapshot version {:?} exists", id));
         }
-        let on_base = self.base() == Some(*parent);
+        let parent_info = *current
+            .map
+            .get(parent)
+            .ok_or_else(|| format!("no snapshot version {:?}", parent))?;
+        let on_base = current.base == Some(*parent);
+        let vid = current.map.values().map(|v| v.vid).max().unwrap_or(0) + 1;
         // On the base, the undo layer needs the rows the merge overwrites.
         // The merge reads each of them on its way down, except at positions
         // where the old version has no row: inside an old compressed path
@@ -321,81 +462,138 @@ impl SnapshotStore {
             capture: on_base.then_some(&capture),
             ..self.view(parent)?
         };
-        let t = Instant::now();
-        let out = merge(&view, leaves, changes)?;
-        let compute = t.elapsed();
-
-        let t = Instant::now();
-        let current = self.versions.read().clone();
-        let parent_info = current.map[parent];
-        let vid = current.map.values().map(|v| v.vid).max().unwrap_or(0) + 1;
-        let mut batch = WriteBatch::default();
         let (base, layer) = (self.cf(CF_BASE), self.cf(CF_LAYER));
-        let mut bytes = 0u64;
-        let mut deleted = 0u64;
-        for (pos, row) in &out.writes {
-            bytes += (pos.len() + row.as_ref().map_or(0, |r| r.len())) as u64;
-            deleted += row.is_none() as u64;
-            if on_base {
-                let old = capture.take(pos);
-                // Release builds of this workspace keep debug assertions on,
-                // so check with a read only under the unit tests.
-                #[cfg(test)]
-                assert_eq!(
-                    old,
-                    self.db
-                        .get_pinned_cf(base, pos)
-                        .map_err(db_err)?
-                        .map(|r| r.to_vec()),
-                    "the merge read every row it overwrites"
-                );
-                batch.put_cf(
-                    layer,
-                    &layer_key(parent_info.vid, pos),
-                    &layer_value(old.as_deref()),
-                );
-                match row {
-                    Some(r) => batch.put_cf(base, pos, r),
-                    None => batch.delete_cf(base, pos),
-                }
-            } else {
-                batch.put_cf(
-                    layer,
-                    &layer_key(vid, pos),
-                    &layer_value(row.as_deref()),
-                );
+        let started = Instant::now();
+        let (mut undo, mut write) = (Duration::ZERO, Duration::ZERO);
+        let (mut rows_written, mut rows_deleted, mut bytes) =
+            (0u64, 0u64, 0u64);
+        let mut first = true;
+        let mut last: Option<WriteBatch> = None;
+        let merged = merge_with(&view, leaves, changes, |part| {
+            let t = Instant::now();
+            let mut batch = WriteBatch::default();
+            if first {
+                let pending = if on_base {
+                    Pending {
+                        undo: Some(parent_info.vid),
+                        unrecorded: None,
+                    }
+                } else {
+                    Pending {
+                        undo: None,
+                        unrecorded: Some(vid),
+                    }
+                };
+                batch.put_cf(self.cf(CF_META), META_PENDING, &pending.encode());
             }
-        }
-        let undo = t.elapsed();
+            for (pos, row) in &part {
+                bytes +=
+                    (pos.len() + row.as_ref().map_or(0, |r| r.len())) as u64;
+                rows_deleted += row.is_none() as u64;
+                rows_written += row.is_some() as u64;
+                if on_base {
+                    let old = capture.take(pos);
+                    // Release builds of this workspace keep debug assertions
+                    // on, so check with a read only under the unit tests.
+                    #[cfg(test)]
+                    assert_eq!(
+                        old,
+                        self.db
+                            .get_pinned_cf(base, pos)
+                            .map_err(db_err)?
+                            .map(|r| r.to_vec()),
+                        "the merge read every row it overwrites"
+                    );
+                    batch.put_cf(
+                        layer,
+                        &layer_key(parent_info.vid, pos),
+                        &layer_value(old.as_deref()),
+                    );
+                    match row {
+                        Some(r) => batch.put_cf(base, pos, r),
+                        None => batch.delete_cf(base, pos),
+                    }
+                } else {
+                    batch.put_cf(
+                        layer,
+                        &layer_key(vid, pos),
+                        &layer_value(row.as_deref()),
+                    );
+                }
+            }
+            // The rows the merge read in this part and did not overwrite;
+            // the parts are disjoint, so none is needed again (the root's
+            // row stays for the last part).
+            capture.clear();
+            undo += t.elapsed();
+            if part.keys().any(|p| p.is_empty()) {
+                // The root's part goes in with the version record.
+                last = Some(batch);
+                return Ok(());
+            }
+            let t = Instant::now();
+            {
+                let mut versions = self.versions.write();
+                self.db.write(batch).map_err(db_err)?;
+                if on_base && first {
+                    versions.undoing = Some(parent_info.vid);
+                }
+            }
+            first = false;
+            write += t.elapsed();
+            Ok(())
+        });
+        let (root, stats) = match merged {
+            Ok(m) => m,
+            Err(e) => {
+                #[cfg(test)]
+                if self
+                    .leave_cut_merges
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(e);
+                }
+                // Each batch of the undo restores rows and drops their undo
+                // entries together, so a read at the base, which looks at
+                // the undo entry first, finds the old row either way.
+                Self::finish_cut_merge(&self.db)?;
+                self.versions.write().undoing = None;
+                return Err(e);
+            }
+        };
 
         let t = Instant::now();
+        let mut batch = last.unwrap_or_default();
+        batch.delete_cf(self.cf(CF_META), META_PENDING);
         let mut next = current;
         let info = VersionInfo {
             vid,
             link: (!on_base).then_some(*parent),
-            root: out.root,
+            root,
         };
         next.map.insert(id, info);
         if on_base {
             next.map.get_mut(parent).unwrap().link = Some(id);
             next.base = Some(id);
         }
+        next.undoing = None;
         self.stage_versions(&mut batch, &next, &[*parent, id], &[])?;
         {
             let mut versions = self.versions.write();
             self.db.write(batch).map_err(db_err)?;
             *versions = next;
         }
+        write += t.elapsed();
         Ok(MergeReport {
-            root: out.root,
-            rows_read: out.stats.rows_read,
-            leaves_read: out.stats.leaves_read,
-            rows_written: out.writes.len() as u64 - deleted,
-            rows_deleted: deleted,
+            root,
+            rows_read: stats.rows_read,
+            leaves_read: stats.leaves_read,
+            rows_written,
+            rows_deleted,
             bytes_written: bytes,
-            compute,
+            compute: started.elapsed().saturating_sub(undo + write),
             undo,
-            write: t.elapsed(),
+            write,
         })
     }
 
@@ -553,6 +751,40 @@ impl SnapshotStore {
         Ok(())
     }
 
+    /// The version numbers that have layer entries, and the record of a
+    /// change cut short, if any: whether it has an undo layer, whether an
+    /// unrecorded version.
+    #[cfg(test)]
+    pub(super) fn leftovers(
+        &self,
+    ) -> (std::collections::BTreeSet<u32>, Option<(bool, bool)>) {
+        let mut vids = std::collections::BTreeSet::new();
+        for item in self.db.iterator_cf(self.cf(CF_LAYER), IteratorMode::Start)
+        {
+            let (k, _) = item.unwrap();
+            vids.insert(u32::from_be_bytes(k[..4].try_into().unwrap()));
+        }
+        let pending = self
+            .db
+            .get_cf(self.cf(CF_META), META_PENDING)
+            .unwrap()
+            .map(|r| Pending::decode(&r).unwrap())
+            .map(|p| (p.undo.is_some(), p.unrecorded.is_some()));
+        (vids, pending)
+    }
+
+    /// The version numbers of the versions that are layers.
+    #[cfg(test)]
+    pub(super) fn layer_vids(&self) -> std::collections::BTreeSet<u32> {
+        self.versions
+            .read()
+            .map
+            .values()
+            .filter(|v| v.link.is_some())
+            .map(|v| v.vid)
+            .collect()
+    }
+
     /// Flush memtables and compact everything, for measuring disk use.
     pub fn compact(&self) -> Result<()> {
         for name in [CF_BASE, CF_LAYER] {
@@ -609,6 +841,14 @@ impl Capture {
             .lock()
             .entry(pos.to_vec())
             .or_insert_with(|| row.map(|r| r.to_vec()));
+    }
+
+    /// Forget every row read but the root's, which the merge reads first
+    /// and overwrites last.
+    fn clear(&self) {
+        for s in &self.shards {
+            s.lock().retain(|pos, _| pos.is_empty());
+        }
     }
 
     /// The row read at `pos`; none was read where the old version has none.

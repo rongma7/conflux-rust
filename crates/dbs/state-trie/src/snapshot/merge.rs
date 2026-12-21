@@ -16,7 +16,10 @@
 //! subtree from scratch. An unchanged node that moves (its parent folds
 //! into it) is read back the same way, its row or its leaf.
 //!
-//! The 16 subtrees under each node of the top levels are merged in parallel.
+//! The 16 subtrees under the root are merged one after the other, and the
+//! rows of each are handed out as soon as it is done (see [`merge_with`]),
+//! so that the rows of a large batch need not all be in memory at once. The
+//! 16 subtrees under each node of the next levels are merged in parallel.
 
 use super::{leaf_merkle, Child, LeafSource, Result, Row, RowSource};
 use crate::{
@@ -46,8 +49,9 @@ pub struct MergeStats {
     pub leaves_read: u64,
 }
 
-/// Levels whose 16 children are merged in parallel.
-const PAR_DEPTH: usize = 2;
+/// Levels below the root whose 16 children are merged in parallel: nodes
+/// whose compressed path ends at a depth in `1..PAR_DEPTH`.
+const PAR_DEPTH: usize = 3;
 /// Fewer changes than this under a node are not worth a parallel split.
 const PAR_MIN_CHANGES: usize = 256;
 
@@ -56,6 +60,27 @@ const PAR_MIN_CHANGES: usize = 256;
 pub fn merge<R: RowSource, L: LeafSource>(
     rows: &R, leaves: &L, changes: &[(Vec<u8>, Option<Box<[u8]>>)],
 ) -> Result<MergeOutput> {
+    let mut writes = Writes::new();
+    let (root, stats) = merge_with(rows, leaves, changes, |part| {
+        writes.extend(part);
+        Ok(())
+    })?;
+    Ok(MergeOutput {
+        root,
+        writes,
+        stats,
+    })
+}
+
+/// [`merge`], handing the rows to write to `sink` in parts instead: one part
+/// for each subtree under the root that changes, in order, then one for the
+/// root. Every position of a part is under that subtree (the root's part
+/// has only the root), so the parts are disjoint, and a part touches no
+/// position the merge reads afterwards. Answers the new root.
+pub fn merge_with<R: RowSource, L: LeafSource>(
+    rows: &R, leaves: &L, changes: &[(Vec<u8>, Option<Box<[u8]>>)],
+    mut sink: impl FnMut(Writes) -> Result<()>,
+) -> Result<(MerkleHash, MergeStats)> {
     let changes: Vec<Change> = changes
         .iter()
         .map(|(k, v)| {
@@ -79,15 +104,28 @@ pub fn merge<R: RowSource, L: LeafSource>(
     let old_root = rows.row(&[])?;
     let had_root = old_root.is_some();
     let old_root = old_root.unwrap_or_else(empty_row);
-    let mut w = W::default();
-    // The root has no compressed path and never folds into a child.
-    let subs = ctx.children_subs(&[], &old_root, &changes, &mut w)?;
+    // The root has no compressed path and never folds into a child, so the
+    // node at `[j]` stays the root's child `j`: whatever its subtree becomes
+    // is placed under `[j]`.
+    let ranges = by_nibble(&changes, 0);
     let mut root = empty_row();
-    for (j, sub) in subs.into_iter().enumerate() {
-        if let Some(c) = ctx.place(vec![j as u8], sub, &mut w) {
+    for (j, (a, b)) in ranges.into_iter().enumerate() {
+        let old = old_root.child(j as u8);
+        if a == b {
+            if let Some(c) = old {
+                set_child(&mut root, j, c);
+            }
+            continue;
+        }
+        let mut w = W::default();
+        let pos = vec![j as u8];
+        let sub = ctx.merge_slot(&pos, old, &changes[a..b], &mut w)?;
+        if let Some(c) = ctx.place(pos, sub, &mut w) {
             set_child(&mut root, j, c);
         }
+        sink(w.0)?;
     }
+    let mut w = W::default();
     let root_merkle = if root.children.iter().all(|c| *c == MERKLE_NULL_NODE) {
         if had_root {
             w.delete(vec![]);
@@ -97,14 +135,14 @@ pub fn merge<R: RowSource, L: LeafSource>(
         w.put(vec![], &root);
         root.node_merkle()
     };
-    Ok(MergeOutput {
-        root: root_merkle,
-        writes: w.0,
-        stats: MergeStats {
+    sink(w.0)?;
+    Ok((
+        root_merkle,
+        MergeStats {
             rows_read: ctx.rows_read.into_inner(),
             leaves_read: ctx.leaves_read.into_inner(),
         },
-    })
+    ))
 }
 
 fn empty_row() -> Row {
