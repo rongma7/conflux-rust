@@ -4,7 +4,7 @@ import subprocess
 import os
 import sys
 from test_utils.test_scheduler import TestScheduler
-from test_framework.test_framework import TEST_EXIT_INTERRUPT
+from test_framework.test_framework import TEST_EXIT_INTERRUPT, TEST_EXIT_SKIPPED
 
 PORT_MIN = 11000
 PORT_MAX = 65535
@@ -46,6 +46,10 @@ def run_single_test(py, script, test_dir, index, port_min, port_max, conflux_bin
         if err.returncode == TEST_EXIT_INTERRUPT:
             color = YELLOW
             print(color[1] + CIRCLE + " Testcase interrupted " + script + color[0])
+            return
+        if err.returncode == TEST_EXIT_SKIPPED:
+            color = YELLOW
+            print(color[1] + CIRCLE + " Testcase skipped " + script + color[0])
             return
 
         color = RED

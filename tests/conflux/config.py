@@ -70,7 +70,13 @@ small_local_test_conf = dict(
     rpc_enable_metrics = "true",
 )
 
+
+def state_engine():
+    """The state engine every node of this run uses: `mpt` unless
+    CONFLUX_STATE_ENGINE names another one."""
+    return os.environ.get("CONFLUX_STATE_ENGINE") or "mpt"
+
+
 # Run every node on another state engine: CONFLUX_STATE_ENGINE=flat.
-if os.environ.get("CONFLUX_STATE_ENGINE"):
-    small_local_test_conf["state_engine"] = '"{}"'.format(
-        os.environ["CONFLUX_STATE_ENGINE"])
+if state_engine() != "mpt":
+    small_local_test_conf["state_engine"] = '"{}"'.format(state_engine())
