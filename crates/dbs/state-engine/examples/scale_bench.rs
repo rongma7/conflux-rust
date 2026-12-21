@@ -392,7 +392,10 @@ fn main() {
     // LB_FLAT_MEMORY=<history cache>,<history write buffers>,<pending
     // cache>,<pending write buffers> in MiB: the flat store's budget;
     // LB_FLAT_CONFIRM_CHANGES: the changes per batch of its confirmations.
-    if let Ok(m) = std::env::var("LB_FLAT_MEMORY") {
+    // "none" for either: cfx-storage2's default.
+    if std::env::var("LB_FLAT_MEMORY").as_deref() == Ok("none") {
+        config.flat_memory = None;
+    } else if let Ok(m) = std::env::var("LB_FLAT_MEMORY") {
         let v: Vec<usize> = m
             .split(',')
             .map(|x| x.parse().expect("LB_FLAT_MEMORY"))
@@ -409,7 +412,9 @@ fn main() {
             },
         });
     }
-    if let Ok(c) = std::env::var("LB_FLAT_CONFIRM_CHANGES") {
+    if std::env::var("LB_FLAT_CONFIRM_CHANGES").as_deref() == Ok("none") {
+        config.flat_confirm_changes = None;
+    } else if let Ok(c) = std::env::var("LB_FLAT_CONFIRM_CHANGES") {
         config.flat_confirm_changes =
             Some(c.parse().expect("LB_FLAT_CONFIRM_CHANGES"));
     }

@@ -36,7 +36,9 @@ use std::{
     },
     time::Instant,
 };
-use storage2_flat::{CommitOutcome, ConfirmLimits, FlatMemory, FlatStore};
+use storage2_flat::{
+    CommitOutcome, ConfirmLimits, FlatMemory, FlatStore, RocksDbMemory,
+};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -123,8 +125,21 @@ impl EngineConfig {
                 before_stable_checkpoint: true,
                 era_genesis: false,
             },
-            flat_memory: None,
-            flat_confirm_changes: None,
+            // About 1 GiB in all, measured at mainnet scale: below the old
+            // engine's memory, still faster than it.
+            flat_memory: Some(FlatMemory {
+                historical: RocksDbMemory {
+                    block_cache_mib: 384,
+                    write_buffer_mib: 384,
+                },
+                pending: RocksDbMemory {
+                    block_cache_mib: 64,
+                    write_buffer_mib: 192,
+                },
+            }),
+            // Well below a quarter of the smallest write buffer of a
+            // history table under the budget above.
+            flat_confirm_changes: Some(16384),
         }
     }
 }
