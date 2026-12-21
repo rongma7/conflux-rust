@@ -6,11 +6,11 @@ which freezes into `intermediate` is the previous period's delta, but it only
 ever samples `latest_state`, so it stays true if every boundary moves one epoch
 along the chain. This test pins the boundaries to concrete heights.
 
-The expected heights are derived from the engine's own arithmetic, not from
-what the node is observed to do: `StateIndex::height_to_delta_height` maps a
-commit height to the delta depth recorded for it, and
-`get_state_trees_for_next_epoch` shifts when the parent's delta depth equals
-the snapshot period. The two are ported below, so a boundary that moved is a
+The expected heights are derived from the layout arithmetic, not from what
+the node is observed to do (the rules are those of the former engine's
+`StateIndex::height_to_delta_height` and `get_state_trees_for_next_epoch`,
+which the state engine keeps): a commit height maps to a delta depth, and
+the layers shift when the parent's delta depth equals the snapshot period. The two are ported below, so a boundary that moved is a
 disagreement between the formula and the node, not an expected value that was
 read off a run.
 """
@@ -18,7 +18,7 @@ import os
 
 import eth_utils
 
-from conflux.config import default_config, state_engine
+from conflux.config import default_config
 from conflux.rpc import RpcClient
 from conflux.utils import sha3 as keccak, priv_to_addr
 from test_framework.blocktools import encode_hex_0x
@@ -141,27 +141,6 @@ class StorageShiftBoundaryTest(ConfluxTestFramework):
                       first_snapshot)
         assert_equal(first_snapshot, 2 * n + 1)
 
-        # The file system check below reads the old engine's snapshot
-        # directories; another engine lays its files out differently.
-        if state_engine() != "mpt":
-            self.log.info("state engine %s: snapshot directories not checked",
-                          state_engine())
-            self.log.info("Pass")
-            return
-
-        # Same two boundaries seen from the file system: a snapshot is taken at
-        # the epoch which the shift promotes, and at no epoch next to it. The
-        # snapshot of the epoch at height `2n` is only built once the third
-        # period's delta is deep enough: `State::commit` asks
-        # `check_make_snapshot` only when depth >= snapshot_epoch_count / 3,
-        # hence the extra epochs here.
-        self.advance_to_state(2 * n + n // 3 + 5)
-        for boundary in (n, 2 * n):
-            wait_until(lambda: self.snapshot_dir_exists(boundary))
-            self.log.info("snapshot directory present for epoch %d", boundary)
-            assert not self.snapshot_dir_exists(boundary - 1)
-            assert not self.snapshot_dir_exists(boundary + 1)
-
         self.log.info("Pass")
 
     def first_epoch_with(self, roots, layer):
@@ -184,13 +163,6 @@ class StorageShiftBoundaryTest(ConfluxTestFramework):
                 target_epoch + DEFERRED_STATE_EPOCH_COUNT - mined)
         wait_until(lambda: self.rpc.epoch_number(self.rpc.EPOCH_LATEST_STATE)
                    >= target_epoch)
-
-    def snapshot_dir_exists(self, height):
-        epoch_hash = self.rpc.block_by_epoch(hex(height))["hash"]
-        path = os.path.join(
-            self.nodes[FULLNODE0].datadir, "blockchain_data", "storage_db",
-            "snapshot", "sqlite_" + epoch_hash[2:])
-        return os.path.exists(path)
 
     def deploy_contract(self, sender, priv_key, data_hex):
         tx = self.rpc.new_contract_tx(receiver="", data_hex=data_hex,
