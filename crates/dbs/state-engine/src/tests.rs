@@ -609,6 +609,18 @@ fn run_chain(seed: u8, epochs: usize, era: u64) -> Coverage {
     let tip = new.record(pivot.last().unwrap()).unwrap();
     assert_ne!(tip.snapshot_root, primitives::MERKLE_NULL_NODE);
     new.wait_for_snapshots();
+    // The tries the engine holds are reported, shared nodes once.
+    let tries: usize = {
+        let tables = new.tables.read();
+        tables.versions.values().map(|v| v.approx_heap_size()).sum()
+    };
+    let reported = new.heap_size(&mut malloc_size_of::new_malloc_size_ops());
+    assert!(
+        reported > 0 && reported < tries,
+        "heap size {} against {} with shared nodes counted per version",
+        reported,
+        tries
+    );
     cov.compared = compared;
     cov
 }

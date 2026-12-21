@@ -24,7 +24,10 @@ use crate::{
     nibbles::{key_to_nibbles, nibbles_to_key, NibblePath},
 };
 use primitives::{MerkleHash, MERKLE_NULL_NODE};
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 pub struct Node {
     /// The compressed path leading into this node; empty for the root.
@@ -355,6 +358,23 @@ impl TrieVersion {
                 }
             }
         }
+    }
+
+    /// Bytes of the nodes reachable from this version that `seen` does not
+    /// hold yet, which it then holds: summed over several versions, every
+    /// node they share counts once.
+    pub fn heap_size_unseen(&self, seen: &mut HashSet<*const Node>) -> usize {
+        fn walk(n: &Arc<Node>, seen: &mut HashSet<*const Node>) -> usize {
+            if !seen.insert(Arc::as_ptr(n)) {
+                return 0;
+            }
+            // The two reference counts share the node's allocation.
+            2 * std::mem::size_of::<usize>()
+                + std::mem::size_of::<Node>()
+                + n.heap_size()
+                + n.children.iter().map(|c| walk(c, seen)).sum::<usize>()
+        }
+        self.root.as_ref().map_or(0, |r| walk(r, seen))
     }
 
     /// Bytes of the nodes reachable from this version, counting a shared

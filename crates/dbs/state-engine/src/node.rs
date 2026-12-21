@@ -554,7 +554,26 @@ impl NodeStorage for StateEngine {
         );
     }
 
-    fn heap_size(&self, _ops: &mut MallocSizeOfOps) -> usize { 0 }
+    /// The delta and intermediate tries, each node once however many
+    /// versions share it, and the epoch records. The RocksDB caches of the
+    /// flat store and the snapshot table are not counted. The tries are
+    /// walked outside the table lock: a version's nodes never change.
+    fn heap_size(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        let (versions, records) = {
+            let tables = self.tables.read();
+            let versions: Vec<TrieVersion> =
+                tables.versions.values().cloned().collect();
+            (versions, tables.records.len())
+        };
+        let mut seen = std::collections::HashSet::new();
+        let tries: usize =
+            versions.iter().map(|v| v.heap_size_unseen(&mut seen)).sum();
+        let per_record = std::mem::size_of::<EpochId>()
+            + std::mem::size_of::<Arc<EpochRecord>>()
+            + 2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<EpochRecord>();
+        tries + records * per_record
+    }
 }
 
 /// The delta height of an epoch at `height`: 1..=N within a period, N at

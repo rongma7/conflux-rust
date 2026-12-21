@@ -175,6 +175,33 @@ fn versions_do_not_see_each_other() {
     }
 }
 
+/// Versions that share nodes count them once; one that shares all of
+/// them adds nothing.
+#[test]
+fn heap_size_counts_shared_nodes_once() {
+    let mut r = Lcg(5);
+    let mut base = TrieVersion::new();
+    for _ in 0..500 {
+        base.insert(&small_key(&mut r), value(&mut r).into_boxed_slice());
+    }
+    let mut fork = base.clone();
+    for _ in 0..20 {
+        fork.insert(&small_key(&mut r), value(&mut r).into_boxed_slice());
+    }
+    let alone = |t: &TrieVersion| t.heap_size_unseen(&mut HashSet::new());
+    let mut seen = HashSet::new();
+    let base_size = base.heap_size_unseen(&mut seen);
+    assert_eq!(base_size, alone(&base));
+    assert_eq!(base.clone().heap_size_unseen(&mut seen), 0);
+    let fork_extra = fork.heap_size_unseen(&mut seen);
+    assert!(fork_extra > 0, "the fork has nodes of its own");
+    assert!(
+        fork_extra < alone(&fork),
+        "the fork's shared nodes were counted again"
+    );
+    assert!(alone(&fork) > base_size / 2);
+}
+
 #[test]
 fn iter_prefix_matches_map() {
     let mut r = Lcg(5);
