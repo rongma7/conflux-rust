@@ -694,10 +694,15 @@ fn main() {
         )
         .unwrap();
         if height % 1000 == 0 || height == load_epochs {
-            let engine_heap = cfx_storage::NodeStorage::heap_size(
-                &*engine,
-                &mut malloc_size_of::new_malloc_size_ops(),
-            );
+            // Walking the tries is slow while they hold the whole state.
+            let engine_heap = if env_u64("LB_ENGINE_HEAP", 0) != 0 {
+                cfx_storage::NodeStorage::heap_size(
+                    &*engine,
+                    &mut malloc_size_of::new_malloc_size_ops(),
+                )
+            } else {
+                0
+            };
             let je = je::stats();
             println!(
                 "height {} elapsed {:.0}s window {:.1}s max-epoch {:.3}s \
