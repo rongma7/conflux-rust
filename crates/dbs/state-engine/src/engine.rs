@@ -36,7 +36,7 @@ use std::{
     },
     time::Instant,
 };
-use storage2_flat::{CommitOutcome, FlatStore};
+use storage2_flat::{CommitOutcome, ConfirmLimits, FlatMemory, FlatStore};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -64,6 +64,13 @@ pub struct EngineConfig {
     pub flat_confirm_interval: u64,
     /// Which snapshots below the openable bound stay to serve snapshot sync.
     pub sync_snapshots: SyncSnapshots,
+    /// The block caches and write buffers of the flat store's two
+    /// databases; `None`: cfx-storage2's defaults.
+    pub flat_memory: Option<FlatMemory>,
+    /// The changes each batch of a flat store confirmation writes at most;
+    /// `None`: cfx-storage2's default. A batch goes into one write buffer
+    /// whole, so with a small `flat_memory` it must be small too.
+    pub flat_confirm_changes: Option<usize>,
 }
 
 /// The old engine's `provide_more_snapshot_for_sync` and the two switches
@@ -116,6 +123,8 @@ impl EngineConfig {
                 before_stable_checkpoint: true,
                 era_genesis: false,
             },
+            flat_memory: None,
+            flat_confirm_changes: None,
         }
     }
 }
@@ -175,8 +184,14 @@ impl StateEngine {
     pub fn open(config: EngineConfig) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&config.path)
             .map_err(|e| err(format!("create {:?}: {}", config.path, e)))?;
-        let flat = FlatStore::open(&config.path.join("flat"))
-            .map_err(|e| err(e.to_string()))?;
+        let mut flat = FlatStore::open_with_memory(
+            &config.path.join("flat"),
+            config.flat_memory,
+        )
+        .map_err(|e| err(e.to_string()))?;
+        if let Some(changes) = config.flat_confirm_changes {
+            flat = flat.with_confirm_limits(ConfirmLimits { changes });
+        }
         let snapshots = SnapshotStore::open(
             &config.path.join("snapshot"),
             config.snapshot_cache_bytes,

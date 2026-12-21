@@ -33,7 +33,10 @@ use std::time::{Duration, Instant};
 /// of the overwrite log, versions removed, commits removed. Smaller
 /// batches hold the store's lock for less time, so a confirmation waits
 /// less; the reclamation takes more batches. A limit of 0 is taken as 1.
-pub use cfx_storage2::flat::ReclaimLimits;
+pub use cfx_storage2::{
+    backends::impls::kvdb_rocksdb::RocksDbMemory,
+    flat::{ConfirmLimits, FlatMemory, ReclaimLimits},
+};
 
 type Storage = FlatStorage<
     WrappedRocksDb<FlatHistoricalTable>,
@@ -164,6 +167,8 @@ pub struct FlatStore {
     reclaim_running: Arc<AtomicBool>,
     /// The limits of each batch of a reclamation.
     reclaim_limits: ReclaimLimits,
+    /// The limits of each batch a confirmation writes to the history.
+    confirm_limits: ConfirmLimits,
     /// Waiting for `storage` to read it.
     read_waits: WaitCounter,
     /// Waiting for `storage` to add a commit.
@@ -261,15 +266,29 @@ impl FlatStore {
     /// `dir/history`, the pending part in `dir/pending`. The pending part is
     /// recovered.
     pub fn open(dir: &Path) -> Result<Self> {
-        let storage =
-            Storage::open_paths(dir.join("history"), dir.join("pending"))
-                .map_err(backend_err)?;
+        Self::open_with_memory(dir, None)
+    }
+
+    /// Like [`FlatStore::open`], the block cache and the write buffers of
+    /// the two databases sized by `memory` (`None`: cfx-storage2's
+    /// defaults). With a small budget, keep each write batch well below a
+    /// table's share of it: see [`FlatStore::with_confirm_limits`].
+    pub fn open_with_memory(
+        dir: &Path, memory: Option<FlatMemory>,
+    ) -> Result<Self> {
+        let storage = Storage::open_paths_with_memory(
+            dir.join("history"),
+            dir.join("pending"),
+            memory,
+        )
+        .map_err(backend_err)?;
         Ok(Self {
             storage: RwLock::new(storage),
             confirmations: Default::default(),
             background_running: Default::default(),
             reclaim_running: Default::default(),
             reclaim_limits: ReclaimLimits::default(),
+            confirm_limits: ConfirmLimits::default(),
             read_waits: Default::default(),
             commit_waits: Default::default(),
             commit_writes: Default::default(),
@@ -315,6 +334,13 @@ impl FlatStore {
     /// [`ReclaimLimits::default`]).
     pub fn with_reclaim_limits(mut self, limits: ReclaimLimits) -> Self {
         self.reclaim_limits = limits;
+        self
+    }
+
+    /// Sets the limits of each batch the confirmations to come write to the
+    /// history (by default [`ConfirmLimits::default`]).
+    pub fn with_confirm_limits(mut self, limits: ConfirmLimits) -> Self {
+        self.confirm_limits = limits;
         self
     }
 
@@ -566,9 +592,10 @@ impl FlatStore {
             timing.locked += locked_at.elapsed();
             prepared.map_err(backend_err)?
         };
-        let Some(mut confirm) = prepared else {
+        let Some(confirm) = prepared else {
             return Ok(timing);
         };
+        let mut confirm = confirm.with_limits(self.confirm_limits);
         let writing = Instant::now();
         confirm.run().map_err(backend_err)?;
         timing.unlocked = writing.elapsed();

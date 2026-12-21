@@ -2220,13 +2220,13 @@ dependencies = [
 [[package]]
 name = "cfx-storage2"
 version = "0.1.0"
-source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=10a087c#10a087c1295cd9a0c3562ef55aa7fc3451c368f2"
+source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=a014e44#a014e44bef16b44d4acdf351f4b1c86b9ec5d680"
 dependencies = [
  "auto_impl",
  "bincode",
  "ethereum-types 0.9.2",
  "itertools 0.13.0",
- "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=06474591390e06580d2973f4dd45c19f98eab9d8)",
+ "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061)",
  "kvdb-rocksdb 0.17.0",
  "log",
  "lru",
@@ -3883,7 +3883,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "778e2ac28f6c47af28e4907f13ffd1e1ddbd400980a9abd7c8df189bf578a5ad"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5564,7 +5564,7 @@ dependencies = [
 [[package]]
 name = "kvdb"
 version = "0.13.0"
-source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=06474591390e06580d2973f4dd45c19f98eab9d8#06474591390e06580d2973f4dd45c19f98eab9d8"
+source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061#f6e7667490f148b1e530e012f7c8bf33301de061"
 dependencies = [
  "smallvec 1.15.1",
 ]
@@ -5589,9 +5589,9 @@ dependencies = [
 [[package]]
 name = "kvdb-rocksdb"
 version = "0.17.0"
-source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=06474591390e06580d2973f4dd45c19f98eab9d8#06474591390e06580d2973f4dd45c19f98eab9d8"
+source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061#f6e7667490f148b1e530e012f7c8bf33301de061"
 dependencies = [
- "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=06474591390e06580d2973f4dd45c19f98eab9d8)",
+ "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061)",
  "num_cpus",
  "parking_lot 0.12.1",
  "regex",
@@ -8051,7 +8051,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.9.4",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9175,7 +9175,7 @@ dependencies = [
  "getrandom 0.3.2",
  "once_cell",
  "rustix 1.0.8",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9653,7 +9653,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "319c70195101a93f56db4c74733e272d720768e13471f400c78406a326b172b0"
 dependencies = [
  "cc",
- "windows-targets 0.52.6",
+ "windows-targets 0.48.5",
 ]
 
 [[package]]

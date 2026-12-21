@@ -30,11 +30,15 @@
 //! With `MALLOC_CONF=prof:true,lg_prof_sample:19` and `LB_PROF_SECS=<n>` it
 //! dumps a heap profile every n seconds into `LB_DIR` (read them with
 //! jeprof). `LB_SNAPSHOT_CACHE_MB` sets the block cache of the snapshot
-//! node table (default the engine's, 256). Every 1000 epochs the progress line
+//! node table (default the engine's, 256); `LB_FLAT_MEMORY` and
+//! `LB_FLAT_CONFIRM_CHANGES` the flat store's memory budget and confirmation
+//! batches (see below). Every 1000 epochs the progress line
 //! also gives what the engine reports of its own memory (`heap_size`: the delta
 //! tries and records).
 
-use cfx_state_engine::{EngineConfig, StateEngine, SyncSnapshots};
+use cfx_state_engine::{
+    EngineConfig, FlatMemory, RocksDbMemory, StateEngine, SyncSnapshots,
+};
 use cfx_storage::{
     Changeset, CommitMeta, OpenOptions, StateConfirmedView, StorageEngine,
     StorageVersion,
@@ -385,6 +389,30 @@ fn main() {
     let mut config =
         EngineConfig::new(data_dir.clone(), p.snapshot_epochs as u32);
     config.additional_maintained_snapshot_count = 1;
+    // LB_FLAT_MEMORY=<history cache>,<history write buffers>,<pending
+    // cache>,<pending write buffers> in MiB: the flat store's budget;
+    // LB_FLAT_CONFIRM_CHANGES: the changes per batch of its confirmations.
+    if let Ok(m) = std::env::var("LB_FLAT_MEMORY") {
+        let v: Vec<usize> = m
+            .split(',')
+            .map(|x| x.parse().expect("LB_FLAT_MEMORY"))
+            .collect();
+        assert_eq!(v.len(), 4, "LB_FLAT_MEMORY takes four numbers");
+        config.flat_memory = Some(FlatMemory {
+            historical: RocksDbMemory {
+                block_cache_mib: v[0],
+                write_buffer_mib: v[1],
+            },
+            pending: RocksDbMemory {
+                block_cache_mib: v[2],
+                write_buffer_mib: v[3],
+            },
+        });
+    }
+    if let Ok(c) = std::env::var("LB_FLAT_CONFIRM_CHANGES") {
+        config.flat_confirm_changes =
+            Some(c.parse().expect("LB_FLAT_CONFIRM_CHANGES"));
+    }
     // LB_SNAPSHOT_CACHE_MB: the block cache of the snapshot node table.
     config.snapshot_cache_bytes = env_u64(
         "LB_SNAPSHOT_CACHE_MB",
