@@ -291,6 +291,11 @@ impl StateEngine {
     ) -> Result<primitives::MerkleHash> {
         let started = Instant::now();
         self.snapshots.reset().map_err(err)?;
+        let stale: Vec<EpochId> =
+            self.sync_kept.lock().drain().map(|(e, _)| e).collect();
+        self.meta
+            .update_sync_snapshots(None, &[], &stale)
+            .map_err(err)?;
         let mut rows = self.snapshots.bulk_writer().map_err(err)?;
         let mut keys = 0u64;
         let parts = {
@@ -554,7 +559,7 @@ impl NodeStorage for StateEngine {
 
 /// The delta height of an epoch at `height`: 1..=N within a period, N at
 /// a boundary.
-fn delta_height(height: u64, n: u32) -> u32 {
+pub(crate) fn delta_height(height: u64, n: u32) -> u32 {
     if height == 0 {
         0
     } else {

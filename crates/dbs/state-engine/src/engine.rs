@@ -62,6 +62,42 @@ pub struct EngineConfig {
     /// Move the flat store's confirmed part up once the confirmed height is
     /// this far above where it was last moved.
     pub flat_confirm_interval: u64,
+    /// Which snapshots below the openable bound stay to serve snapshot sync.
+    pub sync_snapshots: SyncSnapshots,
+}
+
+/// The old engine's `provide_more_snapshot_for_sync` and the two switches
+/// that refine it. Its other rule, `multiple_of_<m>`, never keeps anything
+/// there (the flag it waits for is never set), so it has no counterpart.
+#[derive(Clone, Debug)]
+pub struct SyncSnapshots {
+    /// `checkpoint`: the snapshots at the stable checkpoint and at every
+    /// era boundary above it.
+    pub stable_checkpoint: bool,
+    /// With `stable_checkpoint`: also the snapshot one period below each of
+    /// those (`keep_snapshot_before_stable_checkpoint`).
+    pub before_stable_checkpoint: bool,
+    /// With `stable_checkpoint`: also the snapshot one era below the stable
+    /// checkpoint (`keep_era_genesis_snapshot`).
+    pub era_genesis: bool,
+}
+
+impl SyncSnapshots {
+    /// Whether the main-chain snapshot at `height` stays: the old engine's
+    /// `extra_snapshots_to_keep_predicate`.
+    fn keep(&self, height: u64, n: u64, checkpoint: u64, era: u64) -> bool {
+        if !self.stable_checkpoint {
+            return false;
+        }
+        let on_era = |h: u64| h >= checkpoint && (h - checkpoint) % era == 0;
+        if on_era(height) {
+            return true;
+        }
+        if on_era(height + n) {
+            return self.before_stable_checkpoint;
+        }
+        self.era_genesis && height == checkpoint.saturating_sub(era)
+    }
 }
 
 impl EngineConfig {
@@ -75,6 +111,11 @@ impl EngineConfig {
             full_state_start_height: None,
             full_state_space: None,
             flat_confirm_interval: 1000,
+            sync_snapshots: SyncSnapshots {
+                stable_checkpoint: true,
+                before_stable_checkpoint: true,
+                era_genesis: false,
+            },
         }
     }
 }
@@ -97,6 +138,11 @@ pub struct StateEngine {
     flat_confirming: Arc<AtomicBool>,
     /// The openable lower bound published by the last collection.
     bound: AtomicU64,
+    /// The snapshots kept for sync below the openable bound, by height.
+    pub(crate) sync_kept: Mutex<HashMap<EpochId, u64>>,
+    /// The intermediate height of the bound when the kept snapshots were
+    /// last decided; kept across restarts.
+    sync_period: AtomicU64,
 }
 
 #[derive(Default)]
@@ -146,6 +192,15 @@ impl StateEngine {
                 .map_err(err)?;
         }
         let meta = MetaDb::open(&config.path.join("meta")).map_err(err)?;
+        // A snapshot sync replaces every version; a crash after that and
+        // before the entries go leaves entries whose version is gone.
+        let sync_kept = meta
+            .sync_snapshots()
+            .map_err(err)?
+            .into_iter()
+            .filter(|(e, _)| snapshots.root(e).is_some())
+            .collect();
+        let sync_period = meta.sync_period().map_err(err)?.unwrap_or(u64::MAX);
         let flat_confirmed = flat
             .historical_tip()
             .map_err(|e| err(e.to_string()))?
@@ -161,6 +216,8 @@ impl StateEngine {
             flat_confirmed: AtomicU64::new(flat_confirmed),
             flat_confirming: Default::default(),
             bound: AtomicU64::new(0),
+            sync_kept: Mutex::new(sync_kept),
+            sync_period: AtomicU64::new(sync_period),
         };
         engine.load()?;
         Ok(Arc::new(engine))
@@ -624,8 +681,10 @@ impl StateEngine {
     }
 
     /// Forget everything below `bound` that no epoch at `bound` or above
-    /// needs.
-    fn collect(&self, bound: u64) -> std::result::Result<(), String> {
+    /// needs, except the snapshots kept for sync.
+    fn collect(
+        &self, bound: u64, view: &dyn StateConfirmedView,
+    ) -> std::result::Result<(), String> {
         let _serial = self.commit_lock.lock();
         let n = self.n() as u64;
         let mut tables = self.tables.write();
@@ -681,10 +740,19 @@ impl StateEngine {
 
         let making: HashSet<EpochId> =
             self.making.lock().keys().copied().collect();
-        for id in self.snapshots.version_ids() {
-            if !snapshots.contains(&id) && !making.contains(&id) {
-                self.snapshots.drop_version(&id)?;
-            }
+        let unneeded: Vec<EpochId> = self
+            .snapshots
+            .version_ids()
+            .into_iter()
+            .filter(|id| !snapshots.contains(id) && !making.contains(id))
+            .collect();
+        let to_drop = self.keep_for_sync(bound, &unneeded, view)?;
+        for id in &to_drop {
+            self.snapshots.drop_version(id)?;
+        }
+        // Serving a kept snapshot reads its whole state from the flat store.
+        if let Some(h) = self.sync_kept.lock().values().min() {
+            floor = floor.min(*h);
         }
         if !self.config.archive {
             self.flat.raise_floor(floor).map_err(|e| e.to_string())?;
@@ -703,6 +771,72 @@ impl StateEngine {
 impl StateEngine {
     /// The state of a committed epoch, with what only this engine offers
     /// on it: proofs and storage roots.
+    /// Decide which of the snapshot versions no openable epoch needs stay
+    /// for sync, and record the decision; the others are returned, to be
+    /// dropped. Only main-chain snapshots are kept; one kept earlier is
+    /// dropped once the rule no longer keeps it (the checkpoint moved up).
+    /// Like the old engine, which skips a maintenance round while the
+    /// bound stays in one period, a kept snapshot is only reconsidered
+    /// once the bound enters a new period.
+    fn keep_for_sync(
+        &self, bound: u64, unneeded: &[EpochId], view: &dyn StateConfirmedView,
+    ) -> std::result::Result<Vec<EpochId>, String> {
+        let n = self.n() as u64;
+        let period = bound - crate::node::delta_height(bound, self.n()) as u64;
+        let new_period = self.sync_period.load(Ordering::Acquire) != period;
+        let checkpoint = view.stable_checkpoint_height();
+        let era = view.era_epoch_count();
+        let rule = &self.config.sync_snapshots;
+        let mut kept = self.sync_kept.lock();
+        let (mut added, mut removed, mut to_drop) = (vec![], vec![], vec![]);
+        for id in unneeded {
+            if *id == NULL_EPOCH {
+                // The empty state of the first two periods; nothing to sync.
+                to_drop.push(*id);
+                continue;
+            }
+            let height = match kept.get(id) {
+                Some(h) => Some(*h),
+                None => {
+                    self.flat.commit_height(&id.0).ok().flatten().filter(|h| {
+                        view.pivot_hash_at_height(*h).ok() == Some(*id)
+                    })
+                }
+            };
+            match height {
+                Some(_) if kept.contains_key(id) && !new_period => {}
+                Some(h) if rule.keep(h, n, checkpoint, era) => {
+                    if !kept.contains_key(id) {
+                        added.push((*id, h));
+                    }
+                }
+                _ => {
+                    if kept.contains_key(id) {
+                        removed.push(*id);
+                    }
+                    to_drop.push(*id);
+                }
+            }
+        }
+        // Recorded before the versions go: a crash in between leaves a
+        // version without an entry, decided again at the next collection.
+        self.meta.update_sync_snapshots(
+            Some(period).filter(|_| new_period),
+            &added,
+            &removed,
+        )?;
+        self.sync_period.store(period, Ordering::Release);
+        for (id, h) in added {
+            info!("state engine: snapshot {:?} at {} kept for sync", id, h);
+            kept.insert(id, h);
+        }
+        for id in removed {
+            info!("state engine: snapshot {:?} no longer kept for sync", id);
+            kept.remove(&id);
+        }
+        Ok(to_drop)
+    }
+
     pub fn view(
         self: &Arc<Self>, epoch: &EpochId,
     ) -> Result<Option<EpochView>> {
@@ -824,7 +958,7 @@ impl StorageEngine for StateEngine {
         if bound <= current {
             return current;
         }
-        match self.collect(bound) {
+        match self.collect(bound, view) {
             Ok(()) => {
                 self.bound.store(bound, Ordering::Release);
                 bound

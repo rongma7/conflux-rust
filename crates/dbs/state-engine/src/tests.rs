@@ -155,14 +155,16 @@ fn lookup(
 struct Confirmed<'a> {
     height: u64,
     pivot: &'a [EpochId],
+    checkpoint: u64,
+    era: u64,
 }
 
 impl StateConfirmedView for Confirmed<'_> {
     fn confirmed_height(&self) -> u64 { self.height }
 
-    fn stable_checkpoint_height(&self) -> u64 { 0 }
+    fn stable_checkpoint_height(&self) -> u64 { self.checkpoint }
 
-    fn era_epoch_count(&self) -> u64 { 20000 }
+    fn era_epoch_count(&self) -> u64 { self.era }
 
     fn pivot_hash_at_height(
         &self, height: u64,
@@ -358,6 +360,10 @@ struct Coverage {
     forked_periods: usize,
     restarts: usize,
     collections: usize,
+    /// Main-chain snapshots below the confirmed height that both engines
+    /// serve to a sync, and that neither does.
+    sync_served: usize,
+    sync_refused: usize,
     /// Proofs that reached each layer, and storage roots with a node in
     /// the snapshot or a tombstone in the delta trie.
     proofs: ProofCoverage,
@@ -371,7 +377,26 @@ struct ProofCoverage {
     tombstone_roots: usize,
 }
 
-fn run_chain(seed: u8, epochs: usize) -> Coverage {
+/// Whether `provider` serves the snapshot `id` to a sync, and if so, the
+/// whole of it.
+fn served(
+    provider: &dyn NodeStorage, id: &EpochId,
+) -> Option<(H256, Vec<Vec<u8>>, Vec<Box<[u8]>>)> {
+    let slice = provider
+        .slice_snapshot_for_manifest(id, None, 1 << 20, 1)
+        .ok()
+        .flatten()?;
+    let chunk = provider
+        .load_snapshot_kv_range(id, &[], None, u64::MAX)
+        .unwrap()
+        .expect("a snapshot with a manifest has entries to load");
+    Some((slice.merkle_root, chunk.keys, chunk.values))
+}
+
+/// A chain like the node runs, compared with the old engine after every
+/// commit. The stable checkpoint stays an era below the confirmed height;
+/// with an era as long as the old default nothing is kept for sync.
+fn run_chain(seed: u8, epochs: usize, era: u64) -> Coverage {
     let mut cov = Coverage::default();
     let tmp = tempfile::tempdir().unwrap();
     let new_dir = tmp.path().join("new");
@@ -379,7 +404,7 @@ fn run_chain(seed: u8, epochs: usize) -> Coverage {
     std::fs::create_dir_all(&old_dir).unwrap();
     // Both keep one period below the confirmed height, the node's default.
     let mut old_conf =
-        StorageConfiguration::new_default(old_dir.to_str().unwrap(), N, 20000);
+        StorageConfiguration::new_default(old_dir.to_str().unwrap(), N, era);
     old_conf.additional_maintained_snapshot_count = 1;
     let old = Arc::new(StorageManager::new(old_conf).unwrap());
     let mut new = open_new(&new_dir);
@@ -512,6 +537,8 @@ fn run_chain(seed: u8, epochs: usize) -> Coverage {
                 let view = Confirmed {
                     height: confirmed,
                     pivot: &pivot,
+                    checkpoint: (confirmed / era).saturating_sub(1) * era,
+                    era,
                 };
                 cov.collections += 1;
                 // Below the maintained height the old engine may read with a
@@ -522,6 +549,38 @@ fn run_chain(seed: u8, epochs: usize) -> Coverage {
                     .notify_state_confirmed(&view)
                     .max(old.notify_state_confirmed(&view))
                     .max(confirmed.saturating_sub(N as u64));
+                // Both serve the same snapshots to a sync, the same.
+                new.wait_for_snapshots();
+                for h in (N as u64..confirmed).step_by(N as usize) {
+                    let id = pivot[h as usize];
+                    let got = served(&*new, &id);
+                    let expect = served(&*old, &id);
+                    assert_eq!(
+                        got.is_some(),
+                        expect.is_some(),
+                        "seed {} step {}: the snapshot at {} is served by \
+                         the new engine: {}, by the old: {} (confirmed {}, \
+                         checkpoint {})",
+                        seed,
+                        step,
+                        h,
+                        got.is_some(),
+                        expect.is_some(),
+                        confirmed,
+                        view.checkpoint
+                    );
+                    assert!(
+                        got == expect,
+                        "seed {} step {}: the snapshot at {} differs",
+                        seed,
+                        step,
+                        h
+                    );
+                    match got {
+                        Some(_) => cov.sync_served += 1,
+                        None => cov.sync_refused += 1,
+                    }
+                }
             }
         }
         if step % 37 == 36 {
@@ -558,7 +617,7 @@ fn run_chain(seed: u8, epochs: usize) -> Coverage {
 fn matches_the_old_engine() {
     let mut forked_periods = 0;
     for seed in [1u8, 2, 3] {
-        let cov = run_chain(seed, 160);
+        let cov = run_chain(seed, 160, 20000);
         println!("seed {}: {:?}", seed, cov);
         forked_periods += cov.forked_periods;
         let p = &cov.proofs;
@@ -577,8 +636,21 @@ fn matches_the_old_engine() {
 #[ignore]
 fn matches_the_old_engine_long() {
     for seed in 10u8..18 {
-        let cov = run_chain(seed, 600);
+        let cov = run_chain(seed, 600, 20000);
         println!("seed {}: {:?}", seed, cov);
+    }
+}
+
+/// The snapshots the old engine keeps for sync below the maintained
+/// height (`provide_more_snapshot_for_sync = checkpoint`, with the snapshot
+/// before each checkpoint), with an era of four periods so that the stable
+/// checkpoint moves up several times.
+#[test]
+fn keeps_the_old_engines_sync_snapshots() {
+    for seed in [4u8, 5] {
+        let cov = run_chain(seed, 400, 4 * N as u64);
+        println!("seed {}: {:?}", seed, cov);
+        assert!(cov.sync_served > 0 && cov.sync_refused > 0, "{:?}", cov);
     }
 }
 
@@ -866,6 +938,8 @@ fn genesis_opens_after_collection_and_restart() {
         bound = engine.notify_state_confirmed(&Confirmed {
             height,
             pivot: &pivot,
+            checkpoint: 0,
+            era: 20000,
         });
         engine.wait_for_flat_confirmation();
     }

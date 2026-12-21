@@ -25,8 +25,10 @@ use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };
 use cfx_rpc_cfx_types::apis::ApiSet;
-use cfx_state_engine::{EngineConfig, StateEngine};
-use cfx_storage::{NodeStorage, StorageEngine, StorageManager};
+use cfx_state_engine::{EngineConfig, StateEngine, SyncSnapshots};
+use cfx_storage::{
+    NodeStorage, ProvideExtraSnapshotSyncConfig, StorageEngine, StorageManager,
+};
 use cfx_tasks::TaskManager;
 use cfx_types::{address_util::AddressUtil, Address, Space, U256};
 pub use cfxcore::pos::pos::PosDropHandle;
@@ -292,6 +294,16 @@ pub fn initialize_common_modules(
             engine_config.full_state_start_height =
                 storage_config.full_state_start_height();
             engine_config.full_state_space = storage_config.single_mpt_space;
+            engine_config.sync_snapshots = SyncSnapshots {
+                stable_checkpoint: storage_config
+                    .provide_more_snapshot_for_sync
+                    .contains(
+                        &ProvideExtraSnapshotSyncConfig::StableCheckpoint,
+                    ),
+                before_stable_checkpoint: storage_config
+                    .keep_snapshot_before_stable_checkpoint,
+                era_genesis: storage_config.keep_era_genesis_snapshot,
+            };
             StateEngine::open(engine_config).map_err(|e| {
                 format!("Failed to open the state engine: {}", e)
             })?

@@ -36,6 +36,6 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{EngineConfig, StateEngine};
+pub use engine::{EngineConfig, StateEngine, SyncSnapshots};
 pub use leaves::{pack_nibbles, upper_bound, FlatLeaves};
 pub use view::EpochView;
