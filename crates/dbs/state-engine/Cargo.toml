@@ -27,3 +27,8 @@ rlp = { workspace = true }
 tempfile = { workspace = true }
 # The stats are for the scale bench's memory columns.
 tikv-jemallocator = { workspace = true, features = ["stats"] }
+# The scale bench logs to a file of its own.
+log = { workspace = true, features = ["std"] }
+# The scale bench's CPU profile and per-thread CPU times.
+libc = { workspace = true }
+pprof = { workspace = true }

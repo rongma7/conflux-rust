@@ -35,6 +35,16 @@
 //! batches (see below). With `LB_ENGINE_HEAP=1`, every 1000 epochs the
 //! progress line also gives what the engine reports of its own memory
 //! (`heap_size`: the delta tries and records).
+//!
+//! With `LB_CPU_PROF_EPOCHS=<n>` it samples the CPU of every thread at
+//! `LB_CPU_PROF_HZ` (default 199) and, each time the tip passes a multiple
+//! of n, writes the samples since the last such point to
+//! `cpu.<tip>.folded` (one line per stack, thread name first, outermost
+//! frame first, then the sample count). The sampler leaves out samples
+//! taken in libc, so system calls are missing from it; `threads.csv` has
+//! every thread's user and system CPU from `/proc` every 5 s, and
+//! `epochs.csv` the main thread's user and system CPU of its reads and
+//! commits.
 
 use cfx_state_engine::{
     EngineConfig, FlatMemory, RocksDbMemory, StateEngine, SyncSnapshots,
@@ -369,6 +379,66 @@ fn log_to(path: &Path, start: Instant) {
     }
 }
 
+/// The calling thread's user and system CPU seconds so far.
+fn thread_cpu() -> (f64, f64) {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) };
+    let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+    (s(u.ru_utime), s(u.ru_stime))
+}
+
+/// Every thread of the process: id, name, user and system CPU seconds.
+fn thread_times() -> Vec<(u64, String, f64, f64)> {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let mut out = Vec::new();
+    let Ok(dir) = fs::read_dir("/proc/self/task") else {
+        return out;
+    };
+    for entry in dir.flatten() {
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // pid (comm) state ... utime stime: fields 14 and 15; comm may
+        // hold spaces, so split after its closing parenthesis.
+        let (Some(l), Some(r)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let name = stat[l + 1..r].replace(',', ";");
+        let rest: Vec<&str> = stat[r + 2..].split(' ').collect();
+        let (Some(u), Some(st)) = (rest.get(11), rest.get(12)) else {
+            continue;
+        };
+        let tid = stat[..l].trim().parse().unwrap_or(0);
+        out.push((
+            tid,
+            name,
+            u.parse::<f64>().unwrap_or(0.0) / tick,
+            st.parse::<f64>().unwrap_or(0.0) / tick,
+        ));
+    }
+    out
+}
+
+/// Writes a CPU profile as folded stacks, the samples of equal stacks
+/// summed.
+fn write_folded(report: &pprof::Report, path: &Path) {
+    let mut lines: HashMap<String, isize> = HashMap::new();
+    for (frames, count) in &report.data {
+        let mut line = frames.thread_name_or_id();
+        for frame in frames.frames.iter().rev() {
+            for symbol in frame.iter().rev() {
+                line.push(';');
+                line.push_str(&symbol.to_string());
+            }
+        }
+        *lines.entry(line).or_insert(0) += count;
+    }
+    let mut out = fs::File::create(path).unwrap();
+    for (line, count) in lines {
+        writeln!(out, "{} {}", line, count).unwrap();
+    }
+}
+
 /// The engine's directories sampled.
 const DIRS: [&str; 3] = ["flat", "snapshot", "meta"];
 
@@ -433,7 +503,12 @@ fn main() {
     let storage: Arc<dyn StorageEngine> = engine.clone();
 
     let mut epochs_out = fs::File::create(p.dir.join("epochs.csv")).unwrap();
-    writeln!(epochs_out, "height,t,open_s,read_s,commit_s,maintain_s").unwrap();
+    writeln!(
+        epochs_out,
+        "height,t,open_s,read_s,commit_s,maintain_s,read_ucpu,read_scpu,\
+         commit_ucpu,commit_scpu"
+    )
+    .unwrap();
     let mut roots_out = fs::File::create(p.dir.join("roots.csv")).unwrap();
     let start = Instant::now();
     log_to(&p.dir.join("log.txt"), start);
@@ -449,9 +524,13 @@ fn main() {
         let engine = engine.clone();
         let prof_every = env_f64("LB_PROF_SECS", 0.0);
         let prof_dir = p.dir.clone();
+        let cpu_every = env_u64("LB_CPU_PROF_EPOCHS", 0);
+        let cpu_hz = env_u64("LB_CPU_PROF_HZ", 199) as i32;
         let mut disk_out = fs::File::create(p.dir.join("disk.csv")).unwrap();
         let mut snap_out =
             fs::File::create(p.dir.join("snapshots.csv")).unwrap();
+        let mut threads_out =
+            fs::File::create(p.dir.join("threads.csv")).unwrap();
         thread::spawn(move || {
             writeln!(
                 disk_out,
@@ -463,10 +542,37 @@ fn main() {
             .unwrap();
             writeln!(snap_out, "epoch,tip_at_start,start_t,end_t,secs")
                 .unwrap();
+            writeln!(threads_out, "t,tip,tid,name,utime_s,stime_s").unwrap();
             let mut running: HashMap<EpochId, (u64, f64)> = HashMap::new();
             let mut last_disk = -10.0;
             let mut last_prof = 0.0;
-            while !stop.load(Ordering::Relaxed) {
+            let new_cpu_guard = || {
+                pprof::ProfilerGuardBuilder::default()
+                    .frequency(cpu_hz)
+                    .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                    .build()
+                    .unwrap()
+            };
+            let mut cpu_guard = (cpu_every > 0).then(new_cpu_guard);
+            let mut cpu_next = cpu_every;
+            loop {
+                let stopping = stop.load(Ordering::Relaxed);
+                let tip_now = tip.load(Ordering::Relaxed);
+                if cpu_guard.is_some() && (tip_now >= cpu_next || stopping) {
+                    let guard = cpu_guard.take().unwrap();
+                    write_folded(
+                        &guard.report().build().unwrap(),
+                        &prof_dir.join(format!("cpu.{:06}.folded", tip_now)),
+                    );
+                    drop(guard);
+                    cpu_next = (tip_now / cpu_every + 1) * cpu_every;
+                    if !stopping {
+                        cpu_guard = Some(new_cpu_guard());
+                    }
+                }
+                if stopping {
+                    break;
+                }
                 let t = start.elapsed().as_secs_f64();
                 let now = engine.snapshots_in_progress();
                 for e in &now {
@@ -514,6 +620,20 @@ fn main() {
                     )
                     .unwrap();
                     disk_out.flush().unwrap();
+                    for (tid, name, u, st) in thread_times() {
+                        writeln!(
+                            threads_out,
+                            "{:.1},{},{},{},{:.2},{:.2}",
+                            t,
+                            tip.load(Ordering::Relaxed),
+                            tid,
+                            name,
+                            u,
+                            st
+                        )
+                        .unwrap();
+                    }
+                    threads_out.flush().unwrap();
                 }
                 if prof_every > 0.0 && t - last_prof >= prof_every {
                     last_prof = t;
@@ -600,6 +720,7 @@ fn main() {
 
         let t_open = Instant::now();
         let mut read_s = 0.0;
+        let mut read_cpu = (0.0, 0.0);
         if steady && p.reads_per_epoch > 0 {
             let view = storage
                 .clone()
@@ -607,6 +728,7 @@ fn main() {
                 .unwrap()
                 .unwrap();
             let t_read = Instant::now();
+            let cpu0 = thread_cpu();
             for _ in 0..p.reads_per_epoch {
                 // Only loaded keys, so every read finds a value.
                 let key = key_of(&p, read_rng.below(total_keys));
@@ -614,7 +736,9 @@ fn main() {
                     StorageKeyWithSpace::from_key_bytes_checked(&key).unwrap();
                 assert!(view.get(key).unwrap().is_some());
             }
+            let cpu1 = thread_cpu();
             read_s = t_read.elapsed().as_secs_f64();
+            read_cpu = (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1);
         }
         let open_s = t_open.elapsed().as_secs_f64() - read_s;
 
@@ -643,6 +767,7 @@ fn main() {
         }
 
         let t_commit = Instant::now();
+        let cpu0 = thread_cpu();
         let root = storage
             .clone()
             .commit(
@@ -655,6 +780,8 @@ fn main() {
             )
             .unwrap();
         let commit_s = t_commit.elapsed().as_secs_f64();
+        let cpu1 = thread_cpu();
+        let commit_cpu = (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1);
         if height % 50 == 0 {
             writeln!(
                 roots_out,
@@ -689,13 +816,17 @@ fn main() {
         window_max = window_max.max(epoch_s);
         writeln!(
             epochs_out,
-            "{},{:.3},{:.4},{:.5},{:.4},{:.4}",
+            "{},{:.3},{:.4},{:.5},{:.4},{:.4},{:.5},{:.5},{:.5},{:.5}",
             height,
             start.elapsed().as_secs_f64(),
             open_s,
             read_s,
             commit_s,
-            maintain_s
+            maintain_s,
+            read_cpu.0,
+            read_cpu.1,
+            commit_cpu.0,
+            commit_cpu.1
         )
         .unwrap();
         if height % 1000 == 0 || height == load_epochs {
