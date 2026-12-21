@@ -2,21 +2,22 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-//! The new engine against the old one.
+//! The engine against the old one's recorded answers.
 //!
-//! Random chains of epochs are committed to both: a main line with forks
-//! off it, some of them crossing snapshot boundaries, with confirmations
-//! that let both collect, and restarts of the new engine. After every
-//! commit the two must answer the same three roots, and every epoch both
-//! can open must read the same: point reads, and prefix lookups of every
-//! kind the state code issues, including the prefix that stops inside a
-//! storage key, which the old engine answers from the snapshot only.
+//! Random chains of epochs: a main line with forks off it, some of them
+//! crossing snapshot boundaries, with confirmations that let the engine
+//! collect, and restarts. After every commit the engine must answer what
+//! the old engine answered on the same chain (see `Transcript`): the three
+//! roots, point reads and prefix lookups of every kind the state code
+//! issues, including the prefix that stops inside a storage key, which the
+//! old engine answered from the snapshot only, proofs, and the snapshots
+//! served to a sync.
 
 use crate::{EngineConfig, StateEngine};
 use cfx_storage::{
     Changeset, CommitMeta, NodeStorage, OpenOptions, SnapshotInfo,
-    SnapshotKeptToProvideSyncStatus, StateConfirmedView, StorageConfiguration,
-    StorageEngine, StorageManager, StorageVersion, StorageView, TrieProof,
+    SnapshotKeptToProvideSyncStatus, StateConfirmedView, StorageEngine,
+    StorageVersion, StorageView, TrieProof,
 };
 use cfx_types::{Address, Space, H256};
 use primitives::{EpochId, StateRoot, StorageKey, StorageKeyWithSpace};
@@ -186,9 +187,10 @@ struct Epoch {
 ///
 /// The old engine is gone from the tree; its answers are kept in
 /// `testdata/old_engine/<name>.txt`, recorded while both engines still ran
-/// side by side and answered the same. One line per step: the step, then
-/// the first 8 hex digits of a keccak over the roots, the reads, the proofs
-/// and what is served to a sync in that step.
+/// side by side and answered the same (commit c0112533d, with
+/// `STATE_ENGINE_RECORD_OLD=1`). The files are never written from here. One
+/// line per step: the step, then the first 8 hex digits of a keccak over the
+/// roots, the reads, the proofs and what is served to a sync in that step.
 struct Transcript {
     name: String,
     lines: Vec<String>,
@@ -228,8 +230,7 @@ impl Transcript {
     fn end_step(&mut self, step: usize) {
         let digest =
             |b: &[u8]| format!("{:x}", keccak_hash::keccak(b))[..8].to_string();
-        let parts: Vec<String> =
-            self.step.iter().map(|p| digest(p)).collect();
+        let parts: Vec<String> = self.step.iter().map(|p| digest(p)).collect();
         self.lines.push(format!("{} {}", step, parts.join(" ")));
         self.step = Default::default();
     }
@@ -245,11 +246,6 @@ impl Transcript {
         let path = self.path();
         let mut got = self.lines.join("\n");
         got.push('\n');
-        if std::env::var_os("STATE_ENGINE_RECORD_OLD").is_some() {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, got).unwrap();
-            return;
-        }
         let expect = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
         const KINDS: [&str; 4] = ["roots", "reads", "proofs", "sync"];
@@ -301,41 +297,23 @@ fn restart(
     open_new(dir)
 }
 
+/// Open `epoch` and read through it, if it opens.
 fn compare_views(
-    new: &Arc<StateEngine>, old: &Arc<StorageManager>, epoch: EpochId,
-    rng: &mut ChaChaRng, pool: &Pool, what: &str, t: &mut Transcript,
+    new: &Arc<StateEngine>, epoch: EpochId, rng: &mut ChaChaRng, pool: &Pool,
+    t: &mut Transcript,
 ) -> bool {
     let version = StorageVersion::Epoch(epoch);
     let nv = new.clone().open_state(version, OpenOptions::new()).unwrap();
-    let ov = old.clone().open_state(version, OpenOptions::new()).unwrap();
-    // The old engine opens dead forks a while longer; what the new one
-    // opens, the old one does.
-    assert!(
-        nv.is_none() || ov.is_some(),
-        "{}: only the new engine opens {:?}",
-        what,
-        epoch
-    );
     t.add(READS, &[nv.is_some() as u8]);
-    let (Some(nv), Some(ov)) = (nv, ov) else {
+    let Some(nv) = nv else {
         return false;
     };
     for desc in &pool.keys {
         let n = desc.with(|k| nv.get(k)).unwrap();
-        let o = desc.with(|k| ov.get(k)).unwrap();
-        assert_eq!(n, o, "{}: get {:?} at {:?}", what, desc, epoch);
         t.add_value(READS, &n);
     }
     for p in prefixes(rng, pool) {
         let n = lookup(&*nv, &p);
-        assert_eq!(
-            n,
-            lookup(&*ov, &p),
-            "{}: prefix {:?} at {:?}",
-            what,
-            p,
-            epoch
-        );
         t.add(READS, &(n.len() as u64).to_be_bytes());
         for (k, v) in &n {
             t.add(READS, k);
@@ -345,38 +323,17 @@ fn compare_views(
     true
 }
 
-/// Where two debug renderings first differ, for a readable failure.
-fn first_difference(a: &str, b: &str) -> String {
-    let i = a
-        .bytes()
-        .zip(b.bytes())
-        .position(|(x, y)| x != y)
-        .unwrap_or(a.len().min(b.len()));
-    let from = i.saturating_sub(400);
-    format!(
-        "new: ...{}\nold: ...{}",
-        &a[from..(i + 200).min(a.len())],
-        &b[from..(i + 200).min(b.len())]
-    )
-}
-
 /// Proofs of every key, and storage roots with their proofs for every
-/// account: the same nodes as the old engine's, and each proof checks
-/// against the epoch's roots.
+/// account; each proof checks against the epoch's roots.
 fn compare_proofs(
-    new: &Arc<StateEngine>, old: &Arc<StorageManager>, epoch: EpochId,
-    pool: &Pool, what: &str, cov: &mut ProofCoverage, t: &mut Transcript,
+    new: &Arc<StateEngine>, epoch: EpochId, pool: &Pool, what: &str,
+    cov: &mut ProofCoverage, t: &mut Transcript,
 ) {
     let nv = new.view(&epoch).unwrap().unwrap();
-    let ov = old
-        .open_layered_state(&epoch, OpenOptions::new(), true)
-        .unwrap()
-        .unwrap();
     let root = nv.record.state_root();
     let padding = nv.record.intermediate_padding.clone();
     for desc in &pool.keys {
         let (nval, nproof) = desc.with(|k| nv.get_with_proof(k)).unwrap();
-        let (oval, oproof) = desc.with(|k| ov.get_with_proof(k)).unwrap();
         if nproof.intermediate_proof.is_some() {
             cov.to_intermediate += 1;
         }
@@ -385,24 +342,8 @@ fn compare_proofs(
                 cov.to_snapshot_leaf += 1;
             }
         }
-        assert_eq!(
-            nval, oval,
-            "{}: proved value {:?} at {:?}",
-            what, desc, epoch
-        );
         t.add_value(PROOFS, &nval);
         t.add(PROOFS, &rlp::encode(&nproof));
-        assert!(
-            nproof == oproof,
-            "{}: proof {:?} at {:?}\n{}",
-            what,
-            desc,
-            epoch,
-            first_difference(
-                &format!("{:?}", nproof),
-                &format!("{:?}", oproof)
-            )
-        );
         assert!(
             nproof.is_valid_kv(
                 &desc.plain_key(),
@@ -428,28 +369,6 @@ fn compare_proofs(
         if nroot.delta == primitives::MptValue::TombStone {
             cov.tombstone_roots += 1;
         }
-        let (oroot, oproof) = ov.get_storage_root_with_proof(&address).unwrap();
-        assert_eq!(
-            (
-                nroot.delta.clone(),
-                nroot.intermediate.clone(),
-                nroot.snapshot
-            ),
-            (
-                oroot.delta.clone(),
-                oroot.intermediate.clone(),
-                oroot.snapshot
-            ),
-            "{}: storage root {:?} at {:?}",
-            what,
-            a,
-            epoch
-        );
-        assert_eq!(
-            nproof, oproof,
-            "{}: storage root proof {:?} at {:?}",
-            what, a, epoch
-        );
         t.add(
             PROOFS,
             format!(
@@ -484,8 +403,8 @@ struct Coverage {
     forked_periods: usize,
     restarts: usize,
     collections: usize,
-    /// Main-chain snapshots below the confirmed height that both engines
-    /// serve to a sync, and that neither does.
+    /// Main-chain snapshots below the confirmed height that are served to
+    /// a sync, and that are not.
     sync_served: usize,
     sync_refused: usize,
     /// Proofs that reached each layer, and storage roots with a node in
@@ -517,21 +436,15 @@ fn served(
     Some((slice.merkle_root, chunk.keys, chunk.values))
 }
 
-/// A chain like the node runs, compared with the old engine after every
-/// commit. The stable checkpoint stays an era below the confirmed height;
-/// with an era as long as the old default nothing is kept for sync.
+/// A chain like the node runs, checked against the old engine's answers
+/// after every commit. The stable checkpoint stays an era below the confirmed
+/// height; with an era as long as the old default nothing is kept for sync.
 fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
     let mut cov = Coverage::default();
     let mut t = Transcript::new(&format!("{}_seed{}", name, seed));
     let tmp = tempfile::tempdir().unwrap();
     let new_dir = tmp.path().join("new");
-    let old_dir = tmp.path().join("old");
-    std::fs::create_dir_all(&old_dir).unwrap();
-    // Both keep one period below the confirmed height, the node's default.
-    let mut old_conf =
-        StorageConfiguration::new_default(old_dir.to_str().unwrap(), N, era);
-    old_conf.additional_maintained_snapshot_count = 1;
-    let old = Arc::new(StorageManager::new(old_conf).unwrap());
+    // One period below the confirmed height stays, the node's default.
     let mut new = open_new(&new_dir);
     let mut rng = ChaChaRng::from_seed([seed; 32]);
     let pool = key_pool(&mut rng, 10);
@@ -544,7 +457,7 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
     // The height the fork branches off the main line at.
     let mut fork_base = 0u64;
     let mut confirmed = 0u64;
-    // The higher of the two openable lower bounds the engines answered.
+    // The openable lower bound.
     let mut bound = 0u64;
     let mut compared = 0usize;
     let mut next_id = 1u64;
@@ -606,17 +519,7 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
             epoch_id: id,
             height,
         };
-        let got = new
-            .clone()
-            .commit(parent_version, changeset.clone(), meta)
-            .unwrap();
-        let expect =
-            old.clone().commit(parent_version, changeset, meta).unwrap();
-        assert_eq!(
-            got, expect,
-            "seed {} step {}: roots differ at height {}",
-            seed, step, height
-        );
+        let got = new.clone().commit(parent_version, changeset, meta).unwrap();
         t.add(ROOTS, &rlp::encode(&got));
         all.push(Epoch { id, height });
         let idx = all.len() - 1;
@@ -630,31 +533,20 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
         }
 
         assert!(
-            compare_views(&new, &old, id, &mut rng, &pool, "tip", &mut t),
+            compare_views(&new, id, &mut rng, &pool, &mut t),
             "seed {} step {}: the new tip cannot be opened",
             seed,
             step
         );
-        compare_proofs(
-            &new,
-            &old,
-            id,
-            &pool,
-            "tip",
-            &mut cov.proofs,
-            &mut t,
-        );
+        compare_proofs(&new, id, &pool, "tip", &mut cov.proofs, &mut t);
         compared += 1;
         // An older epoch, which may be on a fork.
         let back = &all[rng.random_range(0..all.len())];
         if back.height >= bound
-            && compare_views(
-                &new, &old, back.id, &mut rng, &pool, "older", &mut t,
-            )
+            && compare_views(&new, back.id, &mut rng, &pool, &mut t)
         {
             compare_proofs(
                 &new,
-                &old,
                 back.id,
                 &pool,
                 "older",
@@ -678,62 +570,13 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
                     era,
                 };
                 cov.collections += 1;
-                // Below the maintained height the old engine may read with a
-                // later snapshot than the epoch's own (it falls back to the
-                // one at the intermediate epoch once the snapshot is gone).
-                // Neither engine is opened there by consensus.
                 let new_bound = new.notify_state_confirmed(&view);
-                let old_bound = old.notify_state_confirmed(&view);
                 bound = new_bound.max(confirmed.saturating_sub(N as u64));
-                assert!(
-                    old_bound <= bound,
-                    "seed {} step {}: the old engine's lower bound {} \
-                     above {}",
-                    seed,
-                    step,
-                    old_bound,
-                    bound
-                );
                 t.add(SYNC, &new_bound.to_be_bytes());
-                // Both serve the same snapshots to a sync, the same.
                 new.wait_for_snapshots();
                 for h in (N as u64..confirmed).step_by(N as usize) {
                     let id = pivot[h as usize];
-                    let got = served(&*new, &id);
-                    let mut expect = served(&*old, &id);
-                    // The old engine deletes a snapshot only once the last
-                    // handle to it closes, which may come a little later.
-                    for _ in 0..100 {
-                        if got.is_some() || expect.is_none() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            20,
-                        ));
-                        expect = served(&*old, &id);
-                    }
-                    assert_eq!(
-                        got.is_some(),
-                        expect.is_some(),
-                        "seed {} step {}: the snapshot at {} is served by \
-                         the new engine: {}, by the old: {} (confirmed {}, \
-                         checkpoint {})",
-                        seed,
-                        step,
-                        h,
-                        got.is_some(),
-                        expect.is_some(),
-                        confirmed,
-                        view.checkpoint
-                    );
-                    assert!(
-                        got == expect,
-                        "seed {} step {}: the snapshot at {} differs",
-                        seed,
-                        step,
-                        h
-                    );
-                    match got {
+                    match served(&*new, &id) {
                         Some((root, keys, values)) => {
                             cov.sync_served += 1;
                             t.add(SYNC, root.as_bytes());
@@ -883,7 +726,7 @@ fn manifest(
 
 /// Restore `snapshot` on `receiver` from `provider`, the chunks coming in
 /// out of order. (The sync drops a chunk that comes twice before the
-/// engine sees it; the old engine's restore does not take one.)
+/// engine sees it.)
 fn sync_from(
     receiver: Arc<dyn NodeStorage>, provider: &dyn NodeStorage,
     info: &SnapshotInfo, parent: &SnapshotInfo, synced_root: StateRoot,
@@ -945,26 +788,19 @@ fn sync_from(
     finished.unwrap();
 }
 
-/// Both sides of a snapshot sync, each engine serving the other: the old
-/// engine restores a snapshot the new one serves and the other way round.
-/// Afterwards both run on from the synced epoch and must answer the roots
-/// of the node that never synced, and read as each other does.
+/// Both sides of a snapshot sync: one engine restores a snapshot another
+/// serves, chunks out of order and wrong ones refused, then runs on from
+/// the synced epoch and must answer the roots of the node that never
+/// synced. What is served, and what the receiver reads and proves, is what
+/// the old engine served and, restored from the new one, read and proved.
 #[test]
 fn snapshot_sync_between_engines() {
     let tmp = tempfile::tempdir().unwrap();
-    let old_engine = |name: &str| {
-        let dir = tmp.path().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let conf =
-            StorageConfiguration::new_default(dir.to_str().unwrap(), N, 20000);
-        Arc::new(StorageManager::new(conf).unwrap())
-    };
     let mut rng = ChaChaRng::from_seed([9; 32]);
     let pool = key_pool(&mut rng, 12);
     let a = open_new(&tmp.path().join("a"));
-    let o = old_engine("o");
 
-    // The providers run a chain of six periods.
+    // The provider runs a chain of six periods.
     let n = N as usize;
     let mut chain: Vec<(EpochId, Changeset, StateRoot)> = vec![];
     for h in 0..=6 * n {
@@ -979,34 +815,24 @@ fn snapshot_sync_between_engines() {
             height: h as u64,
         };
         let root = a.clone().commit(parent, changeset.clone(), meta).unwrap();
-        let expect = o.clone().commit(parent, changeset.clone(), meta).unwrap();
-        assert_eq!(root, expect, "height {}", h);
         chain.push((id, changeset, root));
     }
     a.wait_for_snapshots();
 
     let s = 3 * n;
     let sid = chain[s].0;
-    let (ap, op): (&dyn NodeStorage, &dyn NodeStorage) = (&*a, &*o);
+    let ap: &dyn NodeStorage = &*a;
     assert_eq!(ap.snapshot_height(&sid), Some(s as u64));
-    assert_eq!(op.snapshot_height(&sid), Some(s as u64));
-    let whole = |p: &dyn NodeStorage| {
-        let c = p.load_snapshot_kv_range(&sid, &[], None, u64::MAX).unwrap();
-        let c = c.unwrap();
-        (c.keys, c.values)
-    };
     let mut t = Transcript::new("sync_between_engines");
-    let (keys, values) = whole(ap);
-    assert_eq!((&keys, &values), (&whole(op).0, &whole(op).1));
-    for (k, v) in keys.iter().zip(&values) {
+    let whole = ap
+        .load_snapshot_kv_range(&sid, &[], None, u64::MAX)
+        .unwrap()
+        .unwrap();
+    for (k, v) in whole.keys.iter().zip(&whole.values) {
         t.add(SYNC, k);
         t.add(SYNC, v);
     }
     let (a_root, a_bounds, a_proofs) = manifest(ap, &sid, 400);
-    let (o_root, o_bounds, o_proofs) = manifest(op, &sid, 400);
-    assert_eq!(a_root, o_root);
-    assert_eq!(a_bounds, o_bounds, "manifest boundaries");
-    assert!(a_proofs == o_proofs, "manifest boundary proofs");
     t.add(SYNC, a_root.as_bytes());
     for (b, p) in a_bounds.iter().zip(&a_proofs) {
         t.add(SYNC, b);
@@ -1040,37 +866,26 @@ fn snapshot_sync_between_engines() {
     };
     let synced_root = chain[s].2.clone();
 
-    // The receivers have committed genesis, as a node has.
+    // The receiver has committed genesis, as a node has.
     let b = open_new(&tmp.path().join("b"));
-    let o2 = old_engine("o2");
-    for e in [b.clone() as Arc<dyn StorageEngine>, o2.clone()] {
-        let meta = CommitMeta {
-            epoch_id: chain[0].0,
-            height: 0,
-        };
-        e.commit(StorageVersion::Empty, chain[0].1.clone(), meta)
-            .unwrap();
-    }
+    let meta = CommitMeta {
+        epoch_id: chain[0].0,
+        height: 0,
+    };
+    b.clone()
+        .commit(StorageVersion::Empty, chain[0].1.clone(), meta)
+        .unwrap();
 
-    // Each sync shuffles with its own random stream.
     sync_from(
         b.clone(),
-        op,
-        &info,
-        &parent,
-        synced_root.clone(),
-        &mut ChaChaRng::from_seed([21; 32]),
-    );
-    sync_from(
-        o2.clone(),
         ap,
         &info,
         &parent,
         synced_root,
-        &mut ChaChaRng::from_seed([22; 32]),
+        &mut ChaChaRng::from_seed([21; 32]),
     );
 
-    assert!(compare_views(&b, &o2, sid, &mut rng, &pool, "synced", &mut t));
+    assert!(compare_views(&b, sid, &mut rng, &pool, &mut t));
     t.end_step(1);
     for h in s + 1..=6 * n {
         let (id, changeset, root) = &chain[h];
@@ -1080,41 +895,21 @@ fn snapshot_sync_between_engines() {
             height: h as u64,
         };
         let got = b.clone().commit(parent, changeset.clone(), meta).unwrap();
-        assert_eq!(&got, root, "new receiver, height {}", h);
-        let got = o2.clone().commit(parent, changeset.clone(), meta).unwrap();
-        assert_eq!(&got, root, "old receiver, height {}", h);
+        assert_eq!(&got, root, "receiver, height {}", h);
         t.add(ROOTS, &rlp::encode(root));
-        assert!(compare_views(
-            &b,
-            &o2,
-            *id,
-            &mut rng,
-            &pool,
-            "after sync",
-            &mut t
-        ));
+        assert!(compare_views(&b, *id, &mut rng, &pool, &mut t));
         let address = cfx_types::AddressWithSpace {
             address: pool.accounts[0].0,
             space: pool.accounts[0].1,
         };
         if h <= s + n {
-            // Both refuse proofs while the synced state stands in for the
+            // Proofs are refused while the synced state stands in for the
             // tries below it.
             let nv = b.clone().open_provable(id).unwrap().unwrap();
-            let ov = o2.clone().open_provable(id).unwrap().unwrap();
             assert!(nv.get_storage_root(&address).is_err());
-            assert!(ov.get_storage_root(&address).is_err());
         } else {
             let mut cov = ProofCoverage::default();
-            compare_proofs(
-                &b,
-                &o2,
-                *id,
-                &pool,
-                "after sync",
-                &mut cov,
-                &mut t,
-            );
+            compare_proofs(&b, *id, &pool, "after sync", &mut cov, &mut t);
         }
         t.end_step(h);
     }
