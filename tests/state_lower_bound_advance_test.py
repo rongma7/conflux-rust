@@ -29,7 +29,7 @@ from conflux.rpc import RpcClient
 from conflux.utils import encode_hex, priv_to_addr
 from test_framework.simple_rpc_proxy import ReceivedErrorResponseError
 from test_framework.test_framework import ConfluxTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, wait_until
 
 ERA_EPOCH_COUNT = 50
 SNAPSHOT_EPOCH_COUNT = ERA_EPOCH_COUNT // 2
@@ -86,13 +86,17 @@ class StateLowerBoundAdvanceTest(ConfluxTestFramework):
 
         rpc_bounds = []
         for batch in range(BATCH_COUNT):
+            decision_before = self.pos_decision_height(client)
             client.generate_empty_blocks(BATCH_SIZE)
+            self.wait_for_pos_decision(client, decision_before)
             bound = self.read_lower_bound(client, genesis_address)
             self.log.info(
-                "batch %d: latest_state=%d latest_checkpoint=%d lower_bound=%s",
+                "batch %d: latest_state=%d latest_checkpoint=%d "
+                "pos_decision=%d lower_bound=%s",
                 batch,
                 client.epoch_number("latest_state"),
                 client.epoch_number("latest_checkpoint"),
+                self.pos_decision_height(client),
                 bound,
             )
             if bound is not None:
@@ -166,6 +170,29 @@ class StateLowerBoundAdvanceTest(ConfluxTestFramework):
         assert balance > 0
 
         self.log.info("Pass")
+
+    def wait_for_pos_decision(self, client, decision_before):
+        """Wait until the PoS pivot decision moves past `decision_before`.
+
+        The confirmed height consensus hands to the storage engine is capped
+        by the PoS pivot decision. That decision follows the PoW confirmation
+        meter, which recomputes its risks only when a block arrives and counts
+        the blocks of the last few seconds against confirmation, and it moves
+        in PoS rounds, i.e. with time. A batch generated faster than that
+        confirms nothing by itself, and with no block after it the meter never
+        looks again. So keep a slow trickle of blocks, as a live chain has,
+        until the decision moves."""
+        def advanced():
+            if self.pos_decision_height(client) > decision_before:
+                return True
+            client.generate_empty_blocks(1)
+            return False
+
+        # wait_until polls every half second, so that is the trickle rate.
+        wait_until(advanced, timeout=120)
+
+    def pos_decision_height(self, client):
+        return int(client.pos_status()["pivotDecision"]["height"], 0)
 
     def read_lower_bound(self, client, address):
         """Read `lower_bound` out of the out-of-bound RPC error, or None while
