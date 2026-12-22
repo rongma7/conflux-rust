@@ -10,11 +10,14 @@ use cfx_state_trie::{
     snapshot::{LeafSource, Result},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use storage2_flat::{CommitId, FlatStore};
+use storage2_flat::{CommitId, FlatStore, HistoricalReader};
 
 pub struct FlatLeaves<'a> {
     pub flat: &'a FlatStore,
     pub commit: CommitId,
+    /// The commit pinned once for every read, when it is historical; a
+    /// pending commit is read through the store each time.
+    historical: Option<HistoricalReader>,
     /// Leaves read, and the nanoseconds the reads took.
     pub reads: AtomicU64,
     pub read_ns: AtomicU64,
@@ -22,9 +25,13 @@ pub struct FlatLeaves<'a> {
 
 impl<'a> FlatLeaves<'a> {
     pub fn new(flat: &'a FlatStore, commit: CommitId) -> Self {
+        // An error here (the state is not readable) comes back from the
+        // reads, which take the other way then.
+        let historical = flat.historical_reader(&commit).ok().flatten();
         FlatLeaves {
             flat,
             commit,
+            historical,
             reads: AtomicU64::new(0),
             read_ns: AtomicU64::new(0),
         }
@@ -55,10 +62,13 @@ impl LeafSource for FlatLeaves<'_> {
         let started = std::time::Instant::now();
         let from = pack_nibbles(pos);
         let to = upper_bound(pos);
-        let found = self
-            .flat
-            .first_in_range(&self.commit, &from, to.as_deref())
-            .map_err(|e| e.to_string())?;
+        let found = match &self.historical {
+            Some(h) => h.first_in_range(&from, to.as_deref()),
+            None => {
+                self.flat.first_in_range(&self.commit, &from, to.as_deref())
+            }
+        }
+        .map_err(|e| e.to_string())?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_ns
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

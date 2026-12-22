@@ -157,6 +157,31 @@ impl RangeIter {
     }
 }
 
+/// Reads of the state of one historical commit, which stays readable while
+/// this lives (it is pinned). Unlike the reads of [`FlatStore`], these take
+/// no lock of the store and do not look the commit up again each time.
+pub struct HistoricalReader {
+    history: FlatHistory<WrappedRocksDb<FlatHistoricalTable>>,
+    commit: H256,
+    _pin: HistoryPin,
+}
+
+impl HistoricalReader {
+    /// The first key in `[from, to)` (`to = None`: no upper end), with its
+    /// value: one seek of the history.
+    pub fn first_in_range(
+        &self, from: &[u8], to: Option<&[u8]>,
+    ) -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
+        Ok(self
+            .history
+            .export(&self.commit, from, to, 1)
+            .map_err(backend_err)?
+            .items
+            .into_iter()
+            .next())
+    }
+}
+
 pub struct FlatStore {
     storage: RwLock<Storage>,
     /// Serializes the confirmations, and the background work they leave.
@@ -501,6 +526,28 @@ impl FlatStore {
             .range_iter(commit, from, to)?
             .next_batch(limit)?
             .unwrap_or_default())
+    }
+
+    /// A reader of the state of `commit` if it is a historical commit;
+    /// `None` if it is pending or unknown.
+    pub fn historical_reader(
+        &self, commit: &CommitId,
+    ) -> Result<Option<HistoricalReader>> {
+        let storage = self.read_storage();
+        let reader = storage.as_reader().map_err(backend_err)?;
+        let commit = to_s2(commit);
+        match reader.commit_height(&commit).map_err(backend_err)? {
+            Some(h) if h < storage.height_of_pending_root() => {
+                let history = storage.history();
+                let pin = history.pin(&commit).map_err(backend_err)?;
+                Ok(Some(HistoricalReader {
+                    history,
+                    commit,
+                    _pin: pin,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An iteration over `[from, to)` (`to = None`: no upper end) in the
