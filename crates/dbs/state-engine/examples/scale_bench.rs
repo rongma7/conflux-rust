@@ -15,7 +15,12 @@
 //! The workload (keys, values, the random streams, the confirmation every
 //! 50 epochs trailing the tip by `LB_CONFIRM_LAG`, the stable checkpoint an
 //! era behind the tip) is copied from `layout_bench.rs` of the flat-kv line
-//! (`d6a9cd633`); the knobs are the same env vars. The engine is configured
+//! (`d6a9cd633`); the knobs are the same env vars, plus `LB_READ_HOT_FRAC`:
+//! the fraction of the reads drawn from the hot keys the writes keep
+//! changing (default 0, all reads uniform over the loaded keys; on mainnet
+//! 37.5% of the reads find the key above the snapshot, from the replay of
+//! one period at height 85.52M in `cfx-minimal-execution`'s
+//! `docs/opprof-full-sweep-2026-07-08.md`). The engine is configured
 //! as a node configures it with the mainnet defaults. Outputs in `LB_DIR`:
 //!
 //! - `epochs.csv`: per epoch, the seconds to open the parent's state, to read,
@@ -103,6 +108,10 @@ struct Params {
     confirm_lag: u64,
     /// Random loaded keys read per steady epoch, before its writes.
     reads_per_epoch: u64,
+    /// The fraction of those reads drawn from the hot keys the writes keep
+    /// changing (so they find the key in the delta or intermediate tree);
+    /// the rest are uniform over all loaded keys.
+    read_hot_frac: f64,
 }
 
 impl Params {
@@ -124,6 +133,7 @@ impl Params {
             hot_keys: env_u64("LB_HOT_KEYS", 10_000),
             confirm_lag: env_u64("LB_CONFIRM_LAG", 100),
             reads_per_epoch: env_u64("LB_READS_PER_EPOCH", 200),
+            read_hot_frac: env_f64("LB_READ_HOT_FRAC", 0.0),
         }
     }
 
@@ -736,7 +746,14 @@ fn main() {
             let cpu0 = thread_cpu();
             for _ in 0..p.reads_per_epoch {
                 // Only loaded keys, so every read finds a value.
-                let key = key_of(&p, read_rng.below(total_keys));
+                let index = if p.read_hot_frac > 0.0
+                    && read_rng.unit() < p.read_hot_frac
+                {
+                    read_rng.below(p.hot_keys.min(total_keys))
+                } else {
+                    read_rng.below(total_keys)
+                };
+                let key = key_of(&p, index);
                 let key =
                     StorageKeyWithSpace::from_key_bytes_checked(&key).unwrap();
                 assert!(view.get(key).unwrap().is_some());
