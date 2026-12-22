@@ -79,6 +79,11 @@ pub struct EngineConfig {
     /// `None`: cfx-storage2's default. A batch goes into one write buffer
     /// whole, so with a small `flat_memory` it must be small too.
     pub flat_confirm_changes: Option<usize>,
+    /// The threads that make a snapshot version, a pool of the engine's
+    /// own: the merge is background work with periods of time to finish,
+    /// it must not take every core from the reads, the commits and the
+    /// databases, nor hold up the other users of rayon's global pool.
+    pub snapshot_merge_threads: usize,
 }
 
 /// The old engine's `provide_more_snapshot_for_sync` and the two switches
@@ -148,6 +153,7 @@ impl EngineConfig {
             // Well below a quarter of the smallest write buffer of a
             // history table under the budget above.
             flat_confirm_changes: Some(16384),
+            snapshot_merge_threads: 4,
         }
     }
 }
@@ -159,6 +165,9 @@ pub struct StateEngine {
     config: EngineConfig,
     pub(crate) flat: Arc<FlatStore>,
     pub(crate) snapshots: SnapshotStore,
+    /// Where the snapshot merges run; see
+    /// [`EngineConfig::snapshot_merge_threads`].
+    merge_pool: rayon::ThreadPool,
     pub(crate) meta: MetaDb,
     pub(crate) tables: RwLock<Tables>,
     /// Commits are serialized; so are collections against them.
@@ -244,8 +253,14 @@ impl StateEngine {
             .historical_tip()
             .map_err(|e| err(e.to_string()))?
             .map_or(0, |(_, h)| h);
+        let merge_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(config.snapshot_merge_threads.max(1))
+            .thread_name(|_| "snapshot merge".into())
+            .build()
+            .map_err(|e| err(format!("snapshot merge pool: {}", e)))?;
         let engine = StateEngine {
             config,
+            merge_pool,
             flat: Arc::new(flat),
             snapshots,
             meta,
@@ -503,7 +518,9 @@ impl StateEngine {
         changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let collected = started.elapsed();
         let leaves = FlatLeaves::new(&self.flat, base.0);
-        let report = self.snapshots.merge(base, *id, &changes, &leaves)?;
+        let report = self
+            .merge_pool
+            .install(|| self.snapshots.merge(base, *id, &changes, &leaves))?;
         info!(
             "state engine: snapshot {:?} made from {:?}: {} changes, root \
              {:?}, {:?} (collect {:?}, merge {:?} of which leaves {} in \

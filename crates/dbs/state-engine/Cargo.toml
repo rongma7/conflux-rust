@@ -14,6 +14,7 @@ log = { workspace = true }
 malloc_size_of = { workspace = true }
 parking_lot = { workspace = true }
 primitives = { workspace = true }
+rayon = { workspace = true }
 rocksdb = { workspace = true }
 storage2-flat = { workspace = true }
 
@@ -22,7 +23,6 @@ keccak-hash = { workspace = true }
 primitives = { workspace = true, features = ["test_no_account_length_check"] }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
-rayon = { workspace = true }
 rlp = { workspace = true }
 tempfile = { workspace = true }
 # The stats are for the scale bench's memory columns.

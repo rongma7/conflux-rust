@@ -30,7 +30,8 @@
 //! With `MALLOC_CONF=prof:true,lg_prof_sample:19` and `LB_PROF_SECS=<n>` it
 //! dumps a heap profile every n seconds into `LB_DIR` (read them with
 //! jeprof). `LB_SNAPSHOT_CACHE_MB` sets the block cache of the snapshot
-//! node table (default the engine's, 256); `LB_FLAT_MEMORY` and
+//! node table (default the engine's, 256), `LB_MERGE_THREADS` the threads
+//! of the snapshot merges (default the engine's); `LB_FLAT_MEMORY` and
 //! `LB_FLAT_CONFIRM_CHANGES` the flat store's memory budget and confirmation
 //! batches (see below). With `LB_ENGINE_HEAP=1`, every 1000 epochs the
 //! progress line also gives what the engine reports of its own memory
@@ -494,6 +495,10 @@ fn main() {
         (config.snapshot_cache_bytes >> 20) as u64,
     ) as usize
         * (1 << 20);
+    // LB_MERGE_THREADS: the threads of the snapshot merges.
+    config.snapshot_merge_threads =
+        env_u64("LB_MERGE_THREADS", config.snapshot_merge_threads as u64)
+            as usize;
     config.sync_snapshots = SyncSnapshots {
         stable_checkpoint: true,
         before_stable_checkpoint: true,
