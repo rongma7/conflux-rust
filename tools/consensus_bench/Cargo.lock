@@ -1810,6 +1810,7 @@ dependencies = [
  "malloc_size_of",
  "parking_lot 0.12.3",
  "primitives",
+ "rayon",
  "rocksdb",
  "storage2-flat",
 ]
@@ -1867,13 +1868,13 @@ dependencies = [
 [[package]]
 name = "cfx-storage2"
 version = "0.1.0"
-source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=6f7b37c#6f7b37c3eec71c2add26e44ab78a035997c83626"
+source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=e96967e#e96967ed5325807664e700f9686fab8f90e6590e"
 dependencies = [
  "auto_impl",
  "bincode",
  "ethereum-types 0.9.2",
  "itertools 0.13.0",
- "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061)",
+ "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=8e6b10e66a3910fa976380a8dd01906549969e3a)",
  "kvdb-rocksdb 0.17.0",
  "log",
  "lru",
@@ -4405,7 +4406,7 @@ dependencies = [
 [[package]]
 name = "kvdb"
 version = "0.13.0"
-source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061#f6e7667490f148b1e530e012f7c8bf33301de061"
+source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=8e6b10e66a3910fa976380a8dd01906549969e3a#8e6b10e66a3910fa976380a8dd01906549969e3a"
 dependencies = [
  "smallvec 1.15.1",
 ]
@@ -4429,9 +4430,9 @@ dependencies = [
 [[package]]
 name = "kvdb-rocksdb"
 version = "0.17.0"
-source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061#f6e7667490f148b1e530e012f7c8bf33301de061"
+source = "git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=8e6b10e66a3910fa976380a8dd01906549969e3a#8e6b10e66a3910fa976380a8dd01906549969e3a"
 dependencies = [
- "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=f6e7667490f148b1e530e012f7c8bf33301de061)",
+ "kvdb 0.13.0 (git+https://github.com/Conflux-Chain/parity-common-rocksdb?rev=8e6b10e66a3910fa976380a8dd01906549969e3a)",
  "num_cpus",
  "parking_lot 0.12.3",
  "regex",
