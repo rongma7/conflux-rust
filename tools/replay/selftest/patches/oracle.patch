@@ -1,0 +1,24 @@
+diff --git a/crates/replay-data-executor/src/consensus/setup.rs b/crates/replay-data-executor/src/consensus/setup.rs
+index 37abf54..1d7ad1f 100644
+--- a/crates/replay-data-executor/src/consensus/setup.rs
++++ b/crates/replay-data-executor/src/consensus/setup.rs
+@@ -49,7 +49,18 @@ impl Replayer {
+             machine.clone(),
+             conf.raw_conf.execute_genesis,
+             conf.raw_conf.chain_id,
+-            &None,
++            // Local change for the replay self test: a test chain with PoS
++            // from genesis has its initial nodes in the genesis.
++            &(if conf.raw_conf.pos_reference_enable_height == 0 {
++                Some(
++                    cfxcore::consensus::pos_handler::read_initial_nodes_from_file(
++                        conf.raw_conf.pos_initial_nodes_path.as_str(),
++                    )
++                    .map_err(|e| anyhow!("read initial nodes: {e}"))?,
++                )
++            } else {
++                None
++            }),
+         );
+         storage_manager.notify_genesis_hash(genesis.hash());
+         let previous_epoch_hash = genesis.hash();

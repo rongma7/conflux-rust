@@ -1,0 +1,448 @@
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' '--exclude=unused-bins' '--exclude=.git' '--exclude=rust-toolchain.toml' '--exclude=oracle' cfx-minimal-execution/Cargo.toml extractor-build/Cargo.toml
+--- cfx-minimal-execution/Cargo.toml	2026-12-09 15:20:46.394451548 +0800
++++ extractor-build/Cargo.toml	2026-12-23 09:02:23.241875860 +0800
+@@ -32,8 +32,23 @@
+ diem-crypto = { git = "https://github.com/Conflux-Chain/conflux-rust.git", rev = "817bed88afb11161824b7ec93876c76a38250db8" }
+ diem-types = { git = "https://github.com/Conflux-Chain/conflux-rust.git", rev = "817bed88afb11161824b7ec93876c76a38250db8" }
+ primitives = { git = "https://github.com/Conflux-Chain/conflux-rust.git", rev = "817bed88afb11161824b7ec93876c76a38250db8" }
+-rocksdb = { git = "https://github.com/Conflux-Chain/rust-rocksdb.git", rev = "672b02bc21874a5e91705f3642dac3614a7a8f9e" }
++# Local build only: the RocksDB the node of this tree writes with.
++rocksdb = { git = "https://github.com/rongma7/rust-rocksdb", rev = "f74f0c8e9040ea43ad38f4df78d3ec184e126e1b", default-features = false, features = ["snappy"] }
+ 
+ # Internal path crates
+ cfx-minimal-mpt = { path = "crates/minimal-mpt" }
+ cfxpack = { path = "crates/cfxpack" }
++
++# Local build only: resolve the conflux crates from the tree whose node wrote
++# the blockchain_data being extracted.
++[patch."https://github.com/Conflux-Chain/conflux-rust.git"]
++cfx-internal-common = { path = "@TREE@/crates/cfxcore/internal_common" }
++cfx-types = { path = "@TREE@/crates/cfx_types" }
++diem-crypto = { path = "@TREE@/crates/pos/crypto/crypto" }
++diem-types = { path = "@TREE@/crates/pos/types/types" }
++primitives = { path = "@TREE@/crates/primitives" }
++
++[patch.crates-io]
++vrf = { git = "https://github.com/andrcmdr/vrf-rs.git", rev = "f7bdb21f7f5d1858a3bb0183f194440f9a4199b3" }
++sqlite3-sys = { git = "https://github.com/Conflux-Chain/sqlite3-sys.git", rev = "1de8e5998f7c2d919336660b8ef4e8f52ac43844" }
++
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' '--exclude=unused-bins' '--exclude=.git' '--exclude=rust-toolchain.toml' '--exclude=oracle' cfx-minimal-execution/crates/replay-data-extractor/Cargo.toml extractor-build/crates/replay-data-extractor/Cargo.toml
+--- cfx-minimal-execution/crates/replay-data-extractor/Cargo.toml	2026-12-09 15:20:46.397451342 +0800
++++ extractor-build/crates/replay-data-extractor/Cargo.toml	2026-12-23 09:02:23.242875867 +0800
+@@ -32,6 +32,3 @@
+ name = "cfx-replay-data-extractor"
+ path = "src/main.rs"
+ 
+-[[bin]]
+-name = "dump_pos_reward"
+-path = "src/bin/dump_pos_reward.rs"
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' '--exclude=unused-bins' '--exclude=.git' '--exclude=rust-toolchain.toml' '--exclude=oracle' cfx-minimal-execution/crates/replay-data-extractor/src/bin/dump_epoch.rs extractor-build/crates/replay-data-extractor/src/bin/dump_epoch.rs
+--- cfx-minimal-execution/crates/replay-data-extractor/src/bin/dump_epoch.rs	2026-12-09 15:20:46.398451274 +0800
++++ extractor-build/crates/replay-data-extractor/src/bin/dump_epoch.rs	1970-01-01 07:30:00.000000000 +0730
+@@ -1,153 +0,0 @@
+-// Read epoch's on-chain executed/skipped block set and each block's body
+-// straight from blockchain_db, printing REAL block hashes and REAL (signed) tx
+-// hashes. Used to cross-check cfxpack faithfulness against raw node data.
+-//
+-// Usage: dump_epoch <blockchain_db_path> <epoch>
+-use anyhow::{anyhow, Context, Result};
+-use cfx_types::{Space, H256};
+-use primitives::{Block, SignedTransaction};
+-use rlp::Rlp;
+-use rocksdb::{
+-    rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, Cache, ColumnFamilyOptions,
+-    DBOptions, LRUCacheOptions, ReadOptions, DB,
+-};
+-use std::env;
+-use std::sync::Arc;
+-
+-const COL_BLOCKS: &str = "col1";
+-const COL_EPOCH_NUMBERS: &str = "col3";
+-
+-fn main() -> Result<()> {
+-    let args: Vec<String> = env::args().collect();
+-    if args.len() < 3 {
+-        eprintln!("Usage: dump_epoch <blockchain_db_path> <epoch> [end_epoch] [espace_only]");
+-        std::process::exit(1);
+-    }
+-    let db = open_db(&args[1])?;
+-    let start: u64 = args[2].parse().context("parse epoch")?;
+-    let end: u64 = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(start);
+-    let espace_only = args.get(4).map(|s| s == "espace").unwrap_or(false);
+-
+-    for epoch in start..=end {
+-        let executed = read_epoch_hashes(&db, epoch, 0x06)?.unwrap_or_default();
+-        let skipped = read_epoch_hashes(&db, epoch, 0x07)?.unwrap_or_default();
+-        println!("=== epoch {epoch}: executed={} skipped={} ===", executed.len(), skipped.len());
+-        if let Some(pivot) = executed.last() {
+-            match read_deferred_roots(&db, pivot) {
+-                Ok((sr, rr, lr)) => println!(
+-                    "    pivot={pivot:?} deferred_state_root={sr:?} deferred_receipts_root={rr:?} deferred_logs_bloom_hash={lr:?}"
+-                ),
+-                Err(e) => println!("    pivot_hdr read error: {e}"),
+-            }
+-        }
+-        for (i, h) in executed.iter().enumerate() {
+-            let body = read_body(&db, h)?;
+-            let is_pivot = i + 1 == executed.len();
+-            let shown: Vec<_> = body
+-                .iter()
+-                .enumerate()
+-                .filter(|(_, tx)| !espace_only || tx.space() == Space::Ethereum)
+-                .collect();
+-            if espace_only && shown.is_empty() {
+-                continue;
+-            }
+-            println!("[{i}] block={h:?} pivot={is_pivot} height_mod5={} txs={}", 0, body.len());
+-            for (j, tx) in shown {
+-                println!(
+-                    "    tx[{j}] hash={:?} space={:?} sender={:?} nonce={} action={:?} value={}",
+-                    tx.hash(), tx.space(), tx.sender(), tx.nonce(), tx.action(), tx.value()
+-                );
+-            }
+-        }
+-        for (i, h) in skipped.iter().enumerate() {
+-            let body = read_body(&db, h)?;
+-            let shown: Vec<_> = body
+-                .iter()
+-                .enumerate()
+-                .filter(|(_, tx)| !espace_only || tx.space() == Space::Ethereum)
+-                .collect();
+-            if espace_only && shown.is_empty() {
+-                continue;
+-            }
+-            println!("[skip {i}] block={h:?} txs={}", body.len());
+-            for (j, tx) in shown {
+-                println!(
+-                    "    tx[{j}] hash={:?} space={:?} sender={:?} nonce={} action={:?} value={}",
+-                    tx.hash(), tx.space(), tx.sender(), tx.nonce(), tx.action(), tx.value()
+-                );
+-            }
+-        }
+-    }
+-    Ok(())
+-}
+-
+-fn read_epoch_hashes(db: &DB, epoch: u64, suffix: u8) -> Result<Option<Vec<H256>>> {
+-    let mut key = epoch.to_le_bytes().to_vec();
+-    key.push(suffix);
+-    let handle = db.cf_handle(COL_EPOCH_NUMBERS).ok_or_else(|| anyhow!("no col3"))?;
+-    let opts = read_opts();
+-    db.get_cf_opt(handle, &key, &opts)
+-        .map_err(|e| anyhow!("read col3: {e}"))?
+-        .map(|bytes| Rlp::new(&bytes).as_list::<H256>().context("decode hashes"))
+-        .transpose()
+-}
+-
+-// Raw-RLP read of the three deferred roots only. The stored header RLP layout
+-// is: [parent_hash, height, timestamp, author, transactions_root,
+-//      deferred_state_root(5), deferred_receipts_root(6),
+-//      deferred_logs_bloom_hash(7), ...]. These are all BEFORE `nonce`, so the
+-// stored-header pow_hash-at-14 shift does not affect them, and we avoid the
+-// full BlockHeader::decode_with_pow_hash path (which panics on some headers).
+-fn read_deferred_roots(db: &DB, hash: &H256) -> Result<(H256, H256, H256)> {
+-    let handle = db.cf_handle(COL_BLOCKS).ok_or_else(|| anyhow!("no col1"))?;
+-    let opts = read_opts();
+-    let bytes = db
+-        .get_cf_opt(handle, hash.as_bytes(), &opts)
+-        .map_err(|e| anyhow!("read col1 header: {e}"))?
+-        .ok_or_else(|| anyhow!("missing header {hash:?}"))?;
+-    let rlp = Rlp::new(&bytes);
+-    Ok((
+-        rlp.val_at(5).context("deferred_state_root")?,
+-        rlp.val_at(6).context("deferred_receipts_root")?,
+-        rlp.val_at(7).context("deferred_logs_bloom_hash")?,
+-    ))
+-}
+-
+-fn read_body(db: &DB, hash: &H256) -> Result<Vec<Arc<SignedTransaction>>> {
+-    let mut key = hash.as_bytes().to_vec();
+-    key.push(0x02);
+-    let handle = db.cf_handle(COL_BLOCKS).ok_or_else(|| anyhow!("no col1"))?;
+-    let opts = read_opts();
+-    let Some(bytes) = db
+-        .get_cf_opt(handle, &key, &opts)
+-        .map_err(|e| anyhow!("read col1: {e}"))?
+-    else {
+-        return Ok(Vec::new());
+-    };
+-    Block::decode_body_with_tx_public(&Rlp::new(&bytes)).context("decode body")
+-}
+-
+-fn read_opts() -> ReadOptions {
+-    let mut o = ReadOptions::new();
+-    o.fill_cache(false);
+-    o.set_verify_checksums(false);
+-    o
+-}
+-
+-fn open_db(db_path: &str) -> Result<DB> {
+-    let cf_names = ["col0", "col1", "col2", "col3", "col4", "col5", "col6", "col7"];
+-    let mut cfs = Vec::new();
+-    for name in cf_names {
+-        let mut cf_opts = ColumnFamilyOptions::default();
+-        let mut cache_opts = LRUCacheOptions::new();
+-        cache_opts.set_capacity(8 << 20);
+-        let cache = Cache::new_lru_cache(cache_opts);
+-        let mut block_opts = BlockBasedOptions::default();
+-        block_opts.set_block_cache(&cache);
+-        cf_opts.set_block_based_table_factory(&block_opts);
+-        cfs.push(ColumnFamilyDescriptor::new(name, cf_opts));
+-    }
+-    let mut opts = DBOptions::default();
+-    opts.create_if_missing(false);
+-    DB::open_cf_for_read_only(opts, db_path, cfs, false).map_err(|e| anyhow!("open DB {}: {e}", db_path))
+-}
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' '--exclude=unused-bins' '--exclude=.git' '--exclude=rust-toolchain.toml' '--exclude=oracle' cfx-minimal-execution/crates/replay-data-extractor/src/bin/dump_pos_reward.rs extractor-build/crates/replay-data-extractor/src/bin/dump_pos_reward.rs
+--- cfx-minimal-execution/crates/replay-data-extractor/src/bin/dump_pos_reward.rs	2026-12-09 15:20:46.398451274 +0800
++++ extractor-build/crates/replay-data-extractor/src/bin/dump_pos_reward.rs	1970-01-01 07:30:00.000000000 +0730
+@@ -1,118 +0,0 @@
+-use anyhow::{anyhow, Context, Result};
+-use rlp::Rlp;
+-use rocksdb::{
+-    rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, Cache, ColumnFamilyOptions,
+-    DBIterator, DBOptions, LRUCacheOptions, ReadOptions, SeekKey, DB,
+-};
+-use std::env;
+-
+-fn main() -> Result<()> {
+-    let args: Vec<String> = env::args().collect();
+-    match args.get(1).map(|s| s.as_str()) {
+-        Some("get") if args.len() >= 4 => get(&args[2], args[3].parse().context("parse pos_epoch")?),
+-        Some("scan_all") if args.len() >= 3 => scan_all(&args[2]),
+-        _ => {
+-            eprintln!("Usage:");
+-            eprintln!("  dump_pos_reward get <blockchain_db_path> <pos_epoch>");
+-            eprintln!("  dump_pos_reward scan_all <blockchain_db_path>");
+-            eprintln!("    Iterates col7 and prints: pos_epoch execution_epoch_hash");
+-            std::process::exit(1);
+-        }
+-    }
+-}
+-
+-fn open_db(db_path: &str) -> Result<DB> {
+-    let cf_names = [
+-        "col0", "col1", "col2", "col3", "col4", "col5", "col6", "col7",
+-    ];
+-    let mut cfs = Vec::new();
+-    for name in cf_names {
+-        let mut cf_opts = ColumnFamilyOptions::default();
+-        let mut cache_opts = LRUCacheOptions::new();
+-        cache_opts.set_capacity(8 << 20);
+-        let cache = Cache::new_lru_cache(cache_opts);
+-        let mut block_opts = BlockBasedOptions::default();
+-        block_opts.set_block_cache(&cache);
+-        cf_opts.set_block_based_table_factory(&block_opts);
+-        cfs.push(ColumnFamilyDescriptor::new(name, cf_opts));
+-    }
+-    let mut opts = DBOptions::default();
+-    opts.create_if_missing(false);
+-    DB::open_cf_for_read_only(opts, db_path, cfs, false)
+-        .map_err(|e| anyhow!("open DB {}: {e}", db_path))
+-}
+-
+-fn scan_all(db_path: &str) -> Result<()> {
+-    let db = open_db(db_path)?;
+-    let handle = db
+-        .cf_handle("col7")
+-        .ok_or_else(|| anyhow!("missing col7"))?;
+-
+-    let mut read_opts = ReadOptions::new();
+-    read_opts.fill_cache(false);
+-    read_opts.set_verify_checksums(false);
+-    let mut iter = DBIterator::new_cf(&db, handle, read_opts);
+-    iter.seek(SeekKey::Start)
+-        .map_err(|e| anyhow!("seek col7: {e}"))?;
+-    let mut count = 0u64;
+-    while iter.valid().map_err(|e| anyhow!("iter col7: {e}"))? {
+-        let key = iter.key();
+-        let value = iter.value();
+-        if key.len() == 8 {
+-            let pos_epoch = u64::from_be_bytes(key.try_into().unwrap());
+-            let rlp = Rlp::new(value);
+-            if let Ok(exec_hash_bytes) = rlp.val_at::<Vec<u8>>(1) {
+-                println!("{} 0x{}", pos_epoch, hex::encode(&exec_hash_bytes));
+-                count += 1;
+-            }
+-        }
+-        iter.next()
+-            .map_err(|e| anyhow!("iter next col7: {e}"))?;
+-    }
+-    eprintln!("total: {} entries", count);
+-    Ok(())
+-}
+-
+-fn get(db_path: &str, pos_epoch: u64) -> Result<()> {
+-    let db = open_db(db_path)?;
+-    let handle = db
+-        .cf_handle("col7")
+-        .ok_or_else(|| anyhow!("missing col7"))?;
+-
+-    let key = pos_epoch.to_be_bytes();
+-    let read_opts = ReadOptions::default();
+-    let value = db
+-        .get_cf_opt(handle, &key, &read_opts)
+-        .map_err(|e| anyhow!("get col7: {e}"))?
+-        .ok_or_else(|| anyhow!("no entry for PoS epoch {pos_epoch}"))?;
+-
+-    let rlp = Rlp::new(&value);
+-    let exec_hash_bytes: Vec<u8> = rlp.val_at(1).context("decode exec hash")?;
+-    let exec_hash = format!("0x{}", hex::encode(&exec_hash_bytes));
+-
+-    let rewards_rlp = rlp.at(0).context("decode account_rewards")?;
+-    let count = rewards_rlp.item_count()?;
+-
+-    println!("{{");
+-    println!("  \"pos_epoch\": {},", pos_epoch);
+-    println!("  \"execution_epoch_hash\": \"{}\",", exec_hash);
+-    println!("  \"account_rewards\": [");
+-    for j in 0..count {
+-        let a = rewards_rlp.at(j)?;
+-        let addr_bytes: Vec<u8> = a.val_at(0).context("address")?;
+-        let id_bytes: Vec<u8> = a.val_at(1).context("identifier")?;
+-        let reward_bytes: Vec<u8> = a.val_at(2).context("reward")?;
+-        let reward = cfx_types::U256::from_big_endian(&reward_bytes);
+-        let comma = if j + 1 < count { "," } else { "" };
+-        println!(
+-            "    {{\"address\": \"0x{}\", \"pos_identifier\": \"0x{}\", \"reward\": \"{}\"}}{comma}",
+-            hex::encode(&addr_bytes),
+-            hex::encode(&id_bytes),
+-            reward
+-        );
+-    }
+-    println!("  ]");
+-    println!("}}");
+-
+-    Ok(())
+-}
+diff -ruN '--exclude=target' '--exclude=Cargo.lock' '--exclude=unused-bins' '--exclude=.git' '--exclude=rust-toolchain.toml' '--exclude=oracle' cfx-minimal-execution/crates/replay-data-extractor/src/extract/db.rs extractor-build/crates/replay-data-extractor/src/extract/db.rs
+--- cfx-minimal-execution/crates/replay-data-extractor/src/extract/db.rs	2026-12-09 15:20:46.398451274 +0800
++++ extractor-build/crates/replay-data-extractor/src/extract/db.rs	2026-12-23 09:03:33.091481184 +0800
+@@ -5,9 +5,10 @@
+ use diem_types::committed_block::CommittedBlock;
+ use primitives::{Block, BlockHeader, SignedTransaction};
+ use rlp::Rlp;
++// Local build: rust-rocksdb 0.19, the RocksDB the node of this tree writes with.
+ use rocksdb::{
+-    rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, Cache, ColumnFamilyOptions,
+-    DBIterator, DBOptions, LRUCacheOptions, ReadOptions, SeekKey, DB,
++    BlockBasedOptions, Cache, ColumnFamilyDescriptor, Direction, IteratorMode, Options,
++    ReadOptions, DB,
+ };
+ use std::{
+     collections::{HashMap, HashSet},
+@@ -80,9 +81,9 @@
+             "col0", "col1", "col2", "col3", "col4", "col5", "col6", "col7",
+         ];
+         let (cf, block_caches) = read_only_cf_descriptors(cf_names);
+-        let mut opts = DBOptions::default();
++        let mut opts = Options::default();
+         opts.create_if_missing(false);
+-        let db = DB::open_cf_for_read_only(opts, path.to_str().unwrap(), cf, false)
++        let db = DB::open_cf_descriptors_read_only(&opts, path, cf, false)
+             .map_err(|e| anyhow!("open PoW DB {}: {e}", path.display()))?;
+         Ok(Self {
+             db,
+@@ -119,11 +120,9 @@
+             .db
+             .cf_handle(COL_REWARD_BY_POS_EPOCH)
+             .ok_or_else(|| anyhow!("missing CF {COL_REWARD_BY_POS_EPOCH}"))?;
+-        let mut iter = DBIterator::new_cf(&self.db, handle, no_cache_read_options());
+-        iter.seek(SeekKey::Start)
+-            .map_err(|e| anyhow!("seek col7: {e}"))?;
+-        while iter.valid().map_err(|e| anyhow!("iter col7: {e}"))? {
+-            let value = iter.value().to_vec();
++        for item in self.db.iterator_cf_opt(handle, no_cache_read_options(), IteratorMode::Start) {
++            let (_, value) = item.map_err(|e| anyhow!("iter col7: {e}"))?;
++            let value = value.to_vec();
+             let rlp = Rlp::new(&value);
+             let execution_epoch_hash: H256 =
+                 rlp.val_at(1).context("decode PosRewardInfo exec hash")?;
+@@ -146,7 +145,6 @@
+                     },
+                 );
+             }
+-            iter.next().map_err(|e| anyhow!("iter col7 next: {e}"))?;
+         }
+         Ok(out)
+     }
+@@ -186,9 +184,9 @@
+             "block_by_epoch_and_round",
+         ];
+         let (cf, block_caches) = read_only_cf_descriptors(cf_names);
+-        let mut opts = DBOptions::default();
++        let mut opts = Options::default();
+         opts.create_if_missing(false);
+-        let db = DB::open_cf_for_read_only(opts, path.to_str().unwrap(), cf, false)
++        let db = DB::open_cf_descriptors_read_only(&opts, path, cf, false)
+             .map_err(|e| anyhow!("open PoS DB {}: {e}", path.display()))?;
+         Ok(Self {
+             db,
+@@ -227,13 +225,14 @@
+             .db
+             .cf_handle("event")
+             .ok_or_else(|| anyhow!("missing event CF"))?;
+-        let mut iter = DBIterator::new_cf(&self.db, handle, no_cache_read_options());
+         let seek_key = start_version.to_be_bytes();
+-        iter.seek(SeekKey::Key(&seek_key))
+-            .map_err(|e| anyhow!("seek event CF: {e}"))?;
+         let mut out = Vec::new();
+-        while iter.valid().map_err(|e| anyhow!("iter event CF: {e}"))? {
+-            let key = iter.key();
++        for item in self.db.iterator_cf_opt(
++            handle,
++            no_cache_read_options(),
++            IteratorMode::From(&seek_key, Direction::Forward),
++        ) {
++            let (key, value) = item.map_err(|e| anyhow!("iter event CF: {e}"))?;
+             if key.len() < 8 {
+                 break;
+             }
+@@ -241,12 +240,9 @@
+             if version >= end_version {
+                 break;
+             }
+-            let value = iter.value();
+-            if let Some(entry) = try_decode_unlock_event(value) {
++            if let Some(entry) = try_decode_unlock_event(&value) {
+                 out.push(entry);
+             }
+-            iter.next()
+-                .map_err(|e| anyhow!("iter event CF next: {e}"))?;
+         }
+         Ok(out)
+     }
+@@ -313,20 +309,15 @@
+ 
+ fn read_only_cf_descriptors<const N: usize>(
+     names: [&'static str; N],
+-) -> (Vec<ColumnFamilyDescriptor<'static>>, Vec<Cache>) {
++) -> (Vec<ColumnFamilyDescriptor>, Vec<Cache>) {
+     let mut descriptors = Vec::with_capacity(N);
+     let mut caches = Vec::with_capacity(N);
+     for name in names {
+-        let mut cache_opts = LRUCacheOptions::new();
+-        cache_opts.set_capacity(4 * 1024 * 1024);
+-        let cache = Cache::new_lru_cache(cache_opts);
+-
+-        let mut block_opts = BlockBasedOptions::new();
++        let cache = Cache::new_lru_cache(4 * 1024 * 1024).expect("block cache");
++        let mut block_opts = BlockBasedOptions::default();
+         block_opts.set_block_cache(&cache);
+         block_opts.set_cache_index_and_filter_blocks(true);
+-        block_opts.set_cache_index_and_filter_blocks_with_high_priority(true);
+-
+-        let mut cf_opts = ColumnFamilyOptions::default();
++        let mut cf_opts = Options::default();
+         cf_opts.set_block_based_table_factory(&block_opts);
+         descriptors.push(ColumnFamilyDescriptor::new(name, cf_opts));
+         caches.push(cache);
+@@ -335,7 +326,7 @@
+ }
+ 
+ fn no_cache_read_options() -> ReadOptions {
+-    let mut opts = ReadOptions::new();
++    let mut opts = ReadOptions::default();
+     opts.fill_cache(false);
+     opts.set_verify_checksums(false);
+     opts

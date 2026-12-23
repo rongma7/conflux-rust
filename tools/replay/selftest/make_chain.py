@@ -57,16 +57,24 @@ def pool_address(prefix, i):
 class ReplayChain(ConfluxTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
-        self.conf_parameters["dev_snapshot_epoch_count"] = "20"
-        self.conf_parameters["era_epoch_count"] = "200"
         self.conf_parameters["evm_transaction_block_ratio"] = "1"
 
     def add_options(self, parser):
         parser.add_argument("--epochs", dest="epochs", default=3000, type=int)
         parser.add_argument("--seed", dest="seed", default=1, type=int)
         parser.add_argument(
+            "--snapshot-epochs", dest="snapshot_epochs", default=20, type=int)
+        parser.add_argument(
+            "--era-epochs", dest="era_epochs", default=200, type=int)
+        parser.add_argument(
             "--accounts", dest="accounts", default=3000, type=int,
             help="size of each address pool the transactions draw from")
+
+    def after_options_parsed(self):
+        super().after_options_parsed()
+        self.conf_parameters["dev_snapshot_epoch_count"] = str(
+            self.options.snapshot_epochs)
+        self.conf_parameters["era_epoch_count"] = str(self.options.era_epochs)
 
     def setup_network(self):
         self.add_nodes(self.num_nodes)

@@ -45,11 +45,27 @@ containers up to H are skipped.
 
 ## Self test
 
-    selftest/run_selftest.sh <out dir> <cfx-replay-data-extractor binary> [epochs]
+    selftest/build_tools.sh <cfx-minimal-execution checkout at 298f054> <tools dir>
+    selftest/run_selftest.sh <out dir> <tools dir>/extractor/target/release/cfx-replay-data-extractor \
+        [<tools dir>/oracle/oracle/conflux-rust/target/release/cfx-replay-exec]
 
-builds a local chain with `make_chain.py` (transfers, mapping writes and
-deletions, cross-space transfers, two-block epochs; snapshot period 20, era
-200), extracts it, replays it with two confirmation lags, and checks that a
-replay under altered consensus rules fails. On the local chain the node runs
-the same state engine, so this checks the replay tool, not the engine: the
-engine is checked against mainnet data, which the old engine produced.
+`build_tools.sh` builds the extractor and cfx-minimal-execution's minimal-mpt
+replay (the oracle, which writes checkpoints) with the local changes in
+`selftest/patches/`. The extractor reads the blockchain_data this tree's
+node writes. The oracle gets the PoS genesis of a test chain and the
+collect_files fix.
+
+`run_selftest.sh` builds local chains with `make_chain.py`: transfers,
+mapping writes and deletions, cross-space transfers, and two-block epochs.
+It extracts them and checks two things.
+
+- A 3000-epoch chain with snapshot period 20 replays from genesis with two
+  confirmation lags, and a replay under altered consensus rules fails.
+- With the oracle, a 12000-epoch chain with the mainnet period 2000 replays
+  from the oracle's checkpoint at 6000 to the end, and the same checkpoint
+  with one bit flipped is refused.
+
+On a local chain the node runs the same state engine, so part 1 checks the
+replay tool, not the engine. Part 2 checks the import against minimal-mpt's
+layers. The engine itself is checked against mainnet data, which the old
+engine produced.
