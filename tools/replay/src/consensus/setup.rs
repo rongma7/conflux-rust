@@ -1,20 +1,21 @@
-//! Construction and persistence: build the executor (machine + genesis), seed
-//! the minimal-mpt backend from the genesis dump, and export/restore the
-//! resumable checkpoint.
+//! Construction: parse the chain configuration, open the state engine, and
+//! commit genesis the way the node does.
 
 use super::{Config, EpochCommitment, Replayer};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cfx_config::Configuration;
 use cfx_executor::machine::{Machine, VmFactory};
-use cfx_internal_common::StateRootWithAuxInfo;
 use cfx_parameters::genesis::GENESIS_ACCOUNT_ADDRESS;
-use cfx_storage::{StateIndex, StorageManager, StorageManagerTrait};
-use cfx_types::U256;
+use cfx_state_engine::StateEngine;
+use cfx_storage::StorageEngine;
+use cfx_types::{Space, U256};
 use cfxcore::{
+    consensus::pos_handler::read_initial_nodes_from_file,
     genesis_block::{self, genesis_block},
     NodeType,
 };
 use clap::{Arg, ArgAction, Command};
+use secret_store::SecretStore;
 use std::{collections::BTreeMap, sync::Arc};
 
 impl Replayer {
@@ -26,166 +27,123 @@ impl Replayer {
         let mut conf = parse_configuration(config_path)
             .map_err(|e| anyhow!("load config: {e}"))?;
 
-        let temp_dir =
-            tempfile::tempdir().context("create replay temp state dir")?;
-        conf.raw_conf.conflux_data_dir =
-            temp_dir.path().to_string_lossy().into_owned();
+        let temp_dir = match &config.state_dir {
+            Some(dir) => {
+                // A run always starts from genesis, so it must not pick up
+                // the state of an earlier run.
+                if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+                    bail!("state dir {} is not empty", dir.display());
+                }
+                std::fs::create_dir_all(dir).with_context(|| {
+                    format!("create state dir {}", dir.display())
+                })?;
+                conf.raw_conf.conflux_data_dir =
+                    dir.to_string_lossy().into_owned();
+                None
+            }
+            None => {
+                let dir = tempfile::tempdir()
+                    .context("create replay temp state dir")?;
+                conf.raw_conf.conflux_data_dir =
+                    dir.path().to_string_lossy().into_owned();
+                Some(dir)
+            }
+        };
 
         let vm = VmFactory::new(1024 * 32);
         let machine =
             Arc::new(Machine::new_with_builtin(conf.common_params(), vm));
-        let storage_manager = Arc::new(
-            StorageManager::new(conf.storage_config(&NodeType::Archive))
-                .context("initialize replay storage manager")?,
-        );
+        // A full node, not an archive one: the engine keeps only what a full
+        // node keeps, so the run reclaims state the way the node does.
+        let engine =
+            StateEngine::open(conf.state_engine_config(&NodeType::Full))
+                .map_err(|e| anyhow!("open the state engine: {e}"))?;
 
-        let genesis_accounts =
-            genesis_block::default(conf.is_test_or_dev_mode());
+        let genesis_accounts = load_genesis_accounts(&conf)?;
+        let initial_nodes = if conf.raw_conf.pos_reference_enable_height == 0
+        {
+            Some(
+                read_initial_nodes_from_file(
+                    conf.raw_conf.pos_initial_nodes_path.as_str(),
+                )
+                .map_err(|e| anyhow!("read PoS initial nodes: {e}"))?,
+            )
+        } else {
+            None
+        };
         let genesis = genesis_block(
-            &storage_manager,
+            &(engine.clone() as Arc<dyn StorageEngine>),
             genesis_accounts,
             GENESIS_ACCOUNT_ADDRESS,
             U256::zero(),
             machine.clone(),
             conf.raw_conf.execute_genesis,
             conf.raw_conf.chain_id,
-            &None,
+            &initial_nodes,
         );
-        storage_manager.notify_genesis_hash(genesis.hash());
         let previous_epoch_hash = genesis.hash();
         let genesis_commitment = EpochCommitment {
             state_root: *genesis.block_header.deferred_state_root(),
             receipts_root: *genesis.block_header.deferred_receipts_root(),
             logs_bloom_hash: *genesis.block_header.deferred_logs_bloom_hash(),
         };
-        // `mut` is only consumed by the genesis dump under the minimal-mpt
-        // backend below; the default backend only reads the state root.
-        #[cfg_attr(not(feature = "backend-minimal-mpt"), allow(unused_mut))]
-        let mut genesis_state = storage_manager
-            .get_state_no_commit(
-                StateIndex::new_for_readonly(
-                    &previous_epoch_hash,
-                    &StateRootWithAuxInfo::genesis(&previous_epoch_hash),
-                ),
-                false,
-                None,
-            )
-            .context("open genesis state")?
-            .ok_or_else(|| anyhow!("genesis state missing"))?;
-        let previous_state_root = genesis_state
-            .get_state_root()
-            .context("read genesis state root")?;
-        // Seed the minimal-mpt backend with the genesis state. The whole
-        // genesis lives in the delta trie at this point, so reading with an
-        // empty address prefix dumps every genesis key/value (both spaces) in
-        // canonical form. They are loaded into the delta uncommitted (height
-        // stays 0), matching where the real backend keeps genesis until the
-        // first snapshot boundary.
-        #[cfg(feature = "backend-minimal-mpt")]
-        let minimal_backend = {
-            let genesis_kvs = genesis_state
-                .read_all(
-                    primitives::StorageKey::AddressPrefixKey(b"")
-                        .with_native_space(),
-                )
-                .map_err(|e| anyhow!("dump genesis state: {e}"))?
-                .unwrap_or_default();
-            crate::minimal_backend::MinimalBackend::from_genesis_kvs(
-                genesis_kvs,
-            )
-            .map_err(|e| anyhow!("seed minimal backend genesis: {e}"))?
-        };
-        let snapshot_epoch_count = conf
-            .storage_config(&NodeType::Archive)
-            .consensus_param
-            .snapshot_epoch_count;
+        eprintln!("genesis {:?}", previous_epoch_hash);
 
         Ok(Self {
+            era_epoch_count: conf.raw_conf.era_epoch_count,
+            confirm_lag: config.confirm_lag,
             conf,
-            _temp_dir: Some(temp_dir),
-            storage_manager,
+            _temp_dir: temp_dir,
+            engine,
             machine,
-            snapshot_epoch_count,
+            pivot_hashes: BTreeMap::from([(0, previous_epoch_hash)]),
             previous_epoch_hash,
             previous_epoch_pos_view: None,
             previous_epoch_finalized_epoch: None,
-            previous_state_root,
             commitments_by_height: BTreeMap::from([(0, genesis_commitment)]),
             executed_epochs_by_height: BTreeMap::new(),
             last_verified_ok_height: Some(0),
-            #[cfg(feature = "backend-minimal-mpt")]
-            minimal_backend,
         })
     }
+}
 
-    /// Committed height so far (`== last pivot height`, 0 before any epoch).
-    /// Lets the driver know where a resumed run picks up.
-    #[cfg(feature = "backend-minimal-mpt")]
-    pub fn committed_height(&self) -> u64 {
-        self.minimal_backend.height()
-    }
-
-    /// Atomically write a checkpoint (tmp + rename) by streaming the snapshot
-    /// trie directly to disk, avoiding the ~60-80 GB deep copy that
-    /// `export_persisted()` would allocate via `to_canonical_map()`.
-    #[cfg(feature = "backend-minimal-mpt")]
-    pub fn save_checkpoint_streaming(
-        &self, path: &std::path::Path,
-    ) -> anyhow::Result<()> {
-        use anyhow::Context;
-        use std::io::{BufWriter, Write};
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+/// The genesis accounts, chosen as the node chooses them for the same
+/// configuration (`client::common::initialize_common_modules`).
+fn load_genesis_accounts(
+    conf: &Configuration,
+) -> Result<std::collections::HashMap<cfx_types::AddressWithSpace, U256>> {
+    if !conf.is_test_or_dev_mode() {
+        if conf.raw_conf.genesis_accounts.is_some() {
+            bail!("genesis_accounts files are not supported by the replay");
         }
-        let tmp = path.with_extension("tmp");
-        let file = std::fs::File::create(&tmp)
-            .with_context(|| format!("create checkpoint tmp {}", tmp.display()))?;
-        let mut w = BufWriter::new(file);
-
-        self.minimal_backend.with_state(|state| {
-            crate::checkpoint::CheckpointRef {
-                state,
-                previous_epoch_hash: self.previous_epoch_hash,
-                previous_state_root: &self.previous_state_root,
-                previous_epoch_pos_view: self.previous_epoch_pos_view,
-                previous_epoch_finalized_epoch: self
-                    .previous_epoch_finalized_epoch,
-                commitments: &self.commitments_by_height,
-                executed_epochs: &self.executed_epochs_by_height,
-            }
-            .stream_write(&mut w)
-        })?;
-
-        w.flush().context("flush checkpoint")?;
-        drop(w);
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("rename checkpoint into {}", path.display()))?;
-        Ok(())
+        return Ok(genesis_block::default(false));
     }
-
-    /// Rebuild an executor from a [`RestoredCheckpoint`] whose trie half was
-    /// streamed into a live `State` (see `Checkpoint::load_streaming`), so the
-    /// snapshot is never materialized as a byte-keyed `BTreeMap`.
-    #[cfg(feature = "backend-minimal-mpt")]
-    pub fn restore_streaming(
-        config: Config, restored: crate::checkpoint::CheckpointData,
-    ) -> Result<Self> {
-        let mut executor = Self::new(config)?;
-        executor.minimal_backend =
-            crate::minimal_backend::MinimalBackend::from_state(restored.state);
-        executor.previous_epoch_hash = restored.previous_epoch_hash;
-        executor.previous_state_root = restored.previous_state_root;
-        executor.previous_epoch_pos_view = restored.previous_epoch_pos_view;
-        executor.previous_epoch_finalized_epoch =
-            restored.previous_epoch_finalized_epoch;
-        executor.commitments_by_height = restored.commitments;
-        executor.executed_epochs_by_height = restored.executed_epochs;
-        // Checkpoint is only written at verified-OK boundaries, so the resume
-        // height is itself a valid "last OK" anchor.
-        executor.last_verified_ok_height = Some(restored.height);
-        Ok(executor)
+    let secret_store = SecretStore::new();
+    let mut accounts = std::collections::HashMap::new();
+    let (core, evm) = (
+        &conf.raw_conf.genesis_secrets,
+        &conf.raw_conf.genesis_evm_secrets,
+    );
+    if core.is_none() && evm.is_none() {
+        return Ok(genesis_block::default(true));
     }
+    if let Some(file) = core {
+        accounts.extend(
+            genesis_block::load_secrets_file(file, &secret_store, Space::Native)
+                .map_err(|e| anyhow!("load genesis secrets: {e}"))?,
+        );
+    }
+    if let Some(file) = evm {
+        accounts.extend(
+            genesis_block::load_secrets_file(
+                file,
+                &secret_store,
+                Space::Ethereum,
+            )
+            .map_err(|e| anyhow!("load genesis evm secrets: {e}"))?,
+        );
+    }
+    Ok(accounts)
 }
 
 fn parse_configuration(config_path: &str) -> Result<Configuration, String> {

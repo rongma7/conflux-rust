@@ -50,14 +50,6 @@ impl StreakTracker {
         }
     }
 
-    /// True while an unresolved run of consecutive mismatches is in flight (the
-    /// last observed epoch did not match) or the last pivot was blamed-skipped.
-    /// Lets the driver defer checkpointing so trie state is only persisted at a
-    /// fully-verified boundary (direct- or fold-verified pivot).
-    pub(crate) fn in_unverified_run(&self) -> bool {
-        self.current > 0 || self.last_was_blamed
-    }
-
     pub(crate) fn longest_run(&self) -> usize {
         self.longest
     }

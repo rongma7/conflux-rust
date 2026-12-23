@@ -2,7 +2,7 @@
 //! driver. No replay logic lives here — it is a thin shell over the library.
 
 use anyhow::Result;
-use cfx_replay_data_executor::driver::{self, DriverConfig};
+use cfx_replay::driver::{self, DriverConfig};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -26,30 +26,14 @@ struct Cli {
     /// pivots produce legitimate short mismatch runs.
     #[arg(long, default_value_t = 0)]
     anomaly_streak: usize,
-    /// Checkpoint file for resumable replay (minimal-mpt backend only). When
-    /// set: if the file exists the run resumes from it instead of genesis, and
-    /// it is (re)written every `--checkpoint-every-groups` 2000-epoch groups.
-    /// A crash then resumes from the middle, not from the start.
+    /// Directory for the state engine's files; must be empty or absent.
+    /// Without it the state lives in a temporary directory removed on exit.
     #[arg(long)]
-    checkpoint: Option<PathBuf>,
-    /// Number of 2000-epoch groups between checkpoint writes (default: 100,
-    /// i.e. every 200,000 epochs).
+    state_dir: Option<PathBuf>,
+    /// How many epochs the confirmed height handed to the state engine
+    /// trails the last executed epoch.
     #[arg(long, default_value_t = 100)]
-    checkpoint_every_groups: u64,
-    /// Also write a checkpoint when this many wall-clock seconds have elapsed
-    /// since the last write (still only on a 2000-epoch group boundary).
-    /// Combined with `--checkpoint-every-groups`, whichever limit is reached
-    /// first triggers the write and both counters reset. Unset (default)
-    /// disables the time trigger.
-    #[arg(long)]
-    checkpoint_every_seconds: Option<u64>,
-    /// Exit cleanly right after writing the FIRST checkpoint. With
-    /// `--checkpoint-every-groups N` (resuming from height R), the first write
-    /// lands at `R + N*2000` (a snapshot boundary), so this builds a debug
-    /// "jump-off point" at a chosen height and stops — instead of running the
-    /// whole input. Resume from that checkpoint to reach a target epoch fast.
-    #[arg(long, default_value_t = false)]
-    stop_after_checkpoint: bool,
+    confirm_lag: u64,
 }
 
 impl Cli {
@@ -60,19 +44,17 @@ impl Cli {
             verbose_epochs: self.verbose_epochs,
             max_mismatches: self.max_mismatches,
             anomaly_streak: self.anomaly_streak,
-            checkpoint: self.checkpoint,
-            checkpoint_every_groups: self.checkpoint_every_groups,
-            checkpoint_every_seconds: self.checkpoint_every_seconds,
-            stop_after_checkpoint: self.stop_after_checkpoint,
+            state_dir: self.state_dir,
+            confirm_lag: self.confirm_lag,
         }
     }
 }
 
 fn main() -> Result<()> {
     let cfg = Cli::parse().into_driver_config();
-    // Build (and any checkpoint resume) BEFORE arming the profiler, so the
-    // one-off resume cost is excluded from the steady-state sample.
-    let (mut replayer, resume_height) = driver::build(&cfg)?;
+    // Build (genesis included) before arming the profiler, so the one-off
+    // setup cost is excluded from the steady-state sample.
+    let mut replayer = driver::build(&cfg)?;
 
     // pprof-rs samples via SIGPROF/setitimer (no perf_event), so it works even
     // where perf_event_paranoid is locked down. Writes flamegraph.svg on exit.
@@ -83,7 +65,7 @@ fn main() -> Result<()> {
         .build()
         .ok();
 
-    let result = driver::run(&mut replayer, &cfg, resume_height);
+    let result = driver::run(&mut replayer, &cfg);
 
     #[cfg(feature = "profile")]
     if let Some(guard) = profiler {

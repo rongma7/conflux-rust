@@ -1,0 +1,46 @@
+[package]
+name = "cfx-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4", features = ["derive"] }
+pprof = { version = "0.14", features = ["flamegraph"], optional = true }
+rlp = "0.6"
+ruzstd = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3"
+time = "0.3.47"
+
+cfxpack = { path = "cfxpack" }
+cfx-config = { path = "../../crates/config" }
+cfx-execute-helper = { path = "../../crates/execution/execute-helper" }
+cfx-executor = { path = "../../crates/execution/executor" }
+cfx-parameters = { path = "../../crates/parameters" }
+cfx-state-engine = { path = "../../crates/dbs/state-engine" }
+cfx-statedb = { path = "../../crates/dbs/statedb" }
+cfx-storage = { path = "../../crates/dbs/storage" }
+cfx-types = { path = "../../crates/cfx_types" }
+cfx-vm-types = { path = "../../crates/execution/vm-types" }
+cfxcore = { path = "../../crates/cfxcore/core" }
+primitives = { path = "../../crates/primitives" }
+secret-store = { path = "../../crates/secret_store" }
+
+[features]
+# Sample the run with pprof-rs and write flamegraph.svg on exit.
+profile = ["dep:pprof"]
+
+[workspace]
+members = [".", "cfxpack"]
+
+[patch.crates-io]
+# The same patches as the main workspace.
+vrf = { git = "https://github.com/andrcmdr/vrf-rs.git", rev = "f7bdb21f7f5d1858a3bb0183f194440f9a4199b3" }
+sqlite3-sys = { git = "https://github.com/Conflux-Chain/sqlite3-sys.git", rev = "1de8e5998f7c2d919336660b8ef4e8f52ac43844" }
+
+# As the main workspace builds the node.
+[profile.release]
+overflow-checks = true
+debug-assertions = true

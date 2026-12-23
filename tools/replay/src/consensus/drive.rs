@@ -15,8 +15,7 @@ use cfx_executor::{
     state::{initialize_cip107, initialize_cip137, update_pos_status, State},
 };
 use cfx_statedb::StateDb;
-#[cfg(not(feature = "backend-minimal-mpt"))]
-use cfx_storage::{StateIndex, StorageManagerTrait};
+use cfx_storage::{StateConfirmedView, StorageEngine};
 use cfx_types::{SpaceMap, H256, U256};
 use cfx_vm_types::Env;
 use cfxcore::verification::compute_receipts_root;
@@ -89,11 +88,12 @@ impl Replayer {
             .commit(pivot_hash, None)
             .context("commit replay epoch state")?
             .state_root;
-        let computed_state_root = state_root.aux_info.state_root_hash;
+        let computed_state_root = state_root.compute_state_root_hash();
         self.previous_epoch_hash = pivot_hash;
         self.previous_epoch_pos_view = last_pos_view;
         self.previous_epoch_finalized_epoch = last_finalized_epoch;
-        self.previous_state_root = state_root;
+        self.pivot_hashes.insert(pivot.height, pivot_hash);
+        self.confirm(pivot.height);
 
         let current_commitment = EpochCommitment {
             state_root: computed_state_root,
@@ -239,32 +239,36 @@ fn prefix4_block(hash: H256) -> [u8; 4] {
 
 impl Replayer {
     fn open_next_state(&self, pivot: &Block) -> Result<State> {
-        // The minimal-mpt backend keeps only the latest state and is advanced
-        // in place each epoch, so there is no `StateIndex` history to consult —
-        // every epoch just wraps a fresh adapter over the same shared state.
-        #[cfg(feature = "backend-minimal-mpt")]
+        // As the node does (`ConsensusExecutionHandler::new_state`): read
+        // through the parent's view, hand the changeset to the engine at
+        // commit.
+        let state_db = StateDb::new_for_commit(
+            self.engine.clone() as Arc<dyn StorageEngine>,
+            self.previous_epoch_hash,
+            pivot.height,
+        )
+        .context("open replay state for next epoch")?;
+        State::new(state_db).context("create replay execution state")
+    }
+
+    /// Tell the engine the chain has confirmed the state `confirm_lag`
+    /// epochs below `tip`, as consensus does after each new block, so it
+    /// merges snapshots and reclaims old states while the run goes on.
+    fn confirm(&mut self, tip: u64) {
+        let era = self.era_epoch_count;
+        let view = ConfirmedView {
+            confirmed_height: tip.saturating_sub(self.confirm_lag),
+            // The stable checkpoint trails the tip by about one era.
+            stable_checkpoint_height: (tip / era).saturating_sub(1) * era,
+            era_epoch_count: era,
+            pivot_hashes: &self.pivot_hashes,
+        };
+        let stable = view.stable_checkpoint_height;
+        self.engine.notify_state_confirmed(&view);
+        let floor = stable.saturating_sub(2 * era);
+        if self.pivot_hashes.first_key_value().is_some_and(|(h, _)| *h < floor)
         {
-            let _ = pivot;
-            return State::new(StateDb::new(Box::new(
-                self.minimal_backend.open(),
-            )))
-            .context("create replay execution state (minimal-mpt)");
-        }
-        #[cfg(not(feature = "backend-minimal-mpt"))]
-        {
-            let state_index = StateIndex::new_for_next_epoch(
-                &self.previous_epoch_hash,
-                &self.previous_state_root,
-                pivot.epoch.saturating_sub(1),
-                self.snapshot_epoch_count,
-            );
-            let storage = self
-                .storage_manager
-                .get_state_for_next_epoch(state_index, false)
-                .context("open replay state for next epoch")?
-                .ok_or_else(|| anyhow!("replay state for next epoch missing"))?;
-            State::new(StateDb::new(storage))
-                .context("create replay execution state")
+            self.pivot_hashes = self.pivot_hashes.split_off(&floor);
         }
     }
 
@@ -422,5 +426,28 @@ impl Replayer {
         .context("initialize internal contract accounts")?;
         state.commit_cache(false);
         Ok(secondary_reward)
+    }
+}
+
+struct ConfirmedView<'a> {
+    confirmed_height: u64,
+    stable_checkpoint_height: u64,
+    era_epoch_count: u64,
+    pivot_hashes: &'a std::collections::BTreeMap<u64, H256>,
+}
+
+impl StateConfirmedView for ConfirmedView<'_> {
+    fn confirmed_height(&self) -> u64 { self.confirmed_height }
+
+    fn stable_checkpoint_height(&self) -> u64 { self.stable_checkpoint_height }
+
+    fn era_epoch_count(&self) -> u64 { self.era_epoch_count }
+
+    fn pivot_hash_at_height(
+        &self, height: u64,
+    ) -> std::result::Result<H256, String> {
+        self.pivot_hashes.get(&height).copied().ok_or_else(|| {
+            format!("pivot_hash_at_height: height {height} not kept")
+        })
     }
 }

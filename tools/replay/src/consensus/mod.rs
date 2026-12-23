@@ -2,8 +2,8 @@
 //! each epoch's commitment against the chain.
 //!
 //! The implementation is split by responsibility across this module's children:
-//! - [`setup`]      — construction, genesis seeding, checkpoint export/restore
-//! - [`execution`]  — per-epoch / per-block EVM execution
+//! - [`setup`]      — construction and genesis
+//! - [`drive`]      — per-epoch / per-block EVM execution and state maintenance
 //! - [`settlement`] — block + transaction-fee reward settlement
 //! - [`commitment`] — commitment comparison, height math, memory windows
 //!
@@ -17,8 +17,7 @@ use cfxpack::{
 };
 use cfx_config::Configuration;
 use cfx_executor::machine::Machine;
-use cfx_internal_common::StateRootWithAuxInfo;
-use cfx_storage::StorageManager;
+use cfx_state_engine::StateEngine;
 use cfx_types::H256;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
@@ -33,6 +32,12 @@ pub(crate) use commitment::{EpochCommitment, ExecutedEpoch};
 #[derive(Debug, Clone)]
 pub struct Config {
     pub config_path: PathBuf,
+    /// Where the state engine keeps its files. `None` puts them in a
+    /// temporary directory removed on exit.
+    pub state_dir: Option<PathBuf>,
+    /// How far the confirmed height handed to the state engine trails the
+    /// last executed epoch.
+    pub confirm_lag: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -73,30 +78,24 @@ pub struct EpochReport {
 
 pub struct Replayer {
     conf: Configuration,
-    _temp_dir: Option<TempDir>,
-    // Still used to build genesis under both backends; under the minimal-mpt
-    // backend it is not consulted again after construction.
-    #[cfg_attr(feature = "backend-minimal-mpt", allow(dead_code))]
-    storage_manager: Arc<StorageManager>,
+    engine: Arc<StateEngine>,
     machine: Arc<Machine>,
-    #[cfg_attr(feature = "backend-minimal-mpt", allow(dead_code))]
-    snapshot_epoch_count: u32,
+    era_epoch_count: u64,
+    confirm_lag: u64,
+    /// Pivot hashes of the recent epochs, for the state engine's
+    /// confirmation callback. Pruned to a few eras below the tip.
+    pivot_hashes: BTreeMap<u64, H256>,
     previous_epoch_hash: H256,
     previous_epoch_pos_view: Option<u64>,
     previous_epoch_finalized_epoch: Option<u64>,
-    previous_state_root: StateRootWithAuxInfo,
     commitments_by_height: BTreeMap<u64, EpochCommitment>,
     executed_epochs_by_height: BTreeMap<u64, ExecutedEpoch>,
     /// Most recent pivot height that was verified-OK (not blamed, not
     /// mismatched). Used by `prune_old_state` to keep commitments needed for
-    /// fold verification, and by the driver to gate checkpoint writes.
+    /// fold verification.
     pub(crate) last_verified_ok_height: Option<u64>,
-    // Under the minimal-mpt backend, the single latest state shared across
-    // epochs, seeded from the genesis dump. The cfx-storage `storage_manager`
-    // above is still used to build genesis; only the per-epoch execution state
-    // comes from here instead.
-    #[cfg(feature = "backend-minimal-mpt")]
-    minimal_backend: crate::minimal_backend::MinimalBackend,
+    /// Last, so that it is dropped after the engine has closed its files.
+    _temp_dir: Option<TempDir>,
 }
 
 impl Replayer {
@@ -163,4 +162,18 @@ impl Replayer {
         })
     }
 
+}
+
+impl Drop for Replayer {
+    /// The engine's snapshot merges and flat store confirmations run on
+    /// threads of their own, each holding the engine. Let them finish and let
+    /// go of it, so that the engine closes its files before the temporary
+    /// directory under them is removed.
+    fn drop(&mut self) {
+        self.engine.wait_for_snapshots();
+        self.engine.wait_for_flat_confirmation();
+        while Arc::strong_count(&self.engine) > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
