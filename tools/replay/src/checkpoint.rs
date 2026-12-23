@@ -22,8 +22,8 @@
 //! where bytes is a u64 length and the bytes, a map or seq a u64 count and
 //! the entries, an MptValue a u32 tag, 0 followed by bytes or 1 for a removed
 //! key, the hashes of the last root 32 bytes and every other H256 a 66-byte
-//! hex string. The state is the one after the boundary's rotation: the snapshot is
-//! the full state one period below the boundary, the intermediate map the
+//! hex string. The state is the one after the boundary's rotation: the snapshot
+//! is the full state one period below the boundary, the intermediate map the
 //! delta trie of the period the boundary closes, and the delta map empty.
 //!
 //! The snapshot holds the whole state, so it is not read into memory: `open`
@@ -138,7 +138,9 @@ fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-fn de<T: serde::de::DeserializeOwned>(r: &mut impl Read, what: &str) -> Result<T> {
+fn de<T: serde::de::DeserializeOwned>(
+    r: &mut impl Read, what: &str,
+) -> Result<T> {
     bincode::deserialize_from(r).with_context(|| format!("checkpoint: {what}"))
 }
 
@@ -148,7 +150,10 @@ impl Checkpoint {
             .with_context(|| format!("open checkpoint {}", path.display()))?;
         let mut r = BufReader::with_capacity(1 << 20, file);
         let version: u32 = de(&mut r, "version")?;
-        ensure!(version == VERSION, "checkpoint version {version}, not {VERSION}");
+        ensure!(
+            version == VERSION,
+            "checkpoint version {version}, not {VERSION}"
+        );
         let height: u64 = de(&mut r, "height")?;
         let snapshot_count = read_u64(&mut r)?;
         let snapshot_offset = r.stream_position()?;
@@ -177,7 +182,8 @@ impl Checkpoint {
              right after a boundary can be imported",
             delta.len()
         );
-        let intermediate_padding: [u8; 32] = de(&mut r, "intermediate padding")?;
+        let intermediate_padding: [u8; 32] =
+            de(&mut r, "intermediate padding")?;
         let delta_padding: [u8; 32] = de(&mut r, "delta padding")?;
         let state_height: u64 = de(&mut r, "state height")?;
         ensure!(
@@ -186,8 +192,8 @@ impl Checkpoint {
         );
         let snapshot_epoch_count: u32 = de(&mut r, "snapshot epoch count")?;
         let last_root: Option<RawCommitRoot> = de(&mut r, "last root")?;
-        let last_root =
-            last_root.ok_or_else(|| anyhow!("checkpoint without a last root"))?;
+        let last_root = last_root
+            .ok_or_else(|| anyhow!("checkpoint without a last root"))?;
         let last_root = CommitRoot {
             snapshot_root: H256(last_root.snapshot_root),
             intermediate_delta_root: H256(last_root.intermediate_delta_root),
@@ -218,7 +224,13 @@ impl Checkpoint {
                     .map(|b| rlp::decode::<BlockReceipts>(b).map(Arc::new))
                     .collect::<Result<Vec<_>, _>>()
                     .with_context(|| format!("checkpoint: receipts of {h}"))?;
-                Ok((h, ExecutedEpoch { blocks: e.blocks, receipts }))
+                Ok((
+                    h,
+                    ExecutedEpoch {
+                        blocks: e.blocks,
+                        receipts,
+                    },
+                ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Checkpoint {

@@ -3,17 +3,20 @@
 //! gas-price / address / sender-nonce tables.
 
 use super::{decode_u256_bytes, table_get};
-use crate::codec::{read_uleb128, zigzag_decode};
-use crate::packet::{
-    PosRewardAccount, PosRewardEntry, SenderBaseNonce, UnlockEntry, FLAG_TX_COMPRESSED,
+use crate::{
+    codec::{read_uleb128, zigzag_decode},
+    packet::{
+        PosRewardAccount, PosRewardEntry, SenderBaseNonce, UnlockEntry,
+        FLAG_TX_COMPRESSED,
+    },
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use cfx_types::{Address, AddressSpaceUtil, H256, U256};
 use primitives::{
     transaction::{
-        Cip1559Transaction, Cip2930Transaction, Eip1559Transaction, Eip155Transaction,
-        Eip2930Transaction, Eip7702Transaction, EthereumTransaction, NativeTransaction,
-        TypedNativeTransaction,
+        Cip1559Transaction, Cip2930Transaction, Eip1559Transaction,
+        Eip155Transaction, Eip2930Transaction, Eip7702Transaction,
+        EthereumTransaction, NativeTransaction, TypedNativeTransaction,
     },
     AccessListItem, Action, AuthorizationListItem, SignedTransaction,
 };
@@ -22,13 +25,8 @@ use snap::raw::Decoder as SnapDecoder;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_tx_payload(
-    data: &[u8],
-    tx_segment_offset: usize,
-    tx_offset_units: u64,
-    flags: u8,
-    block_epoch: u64,
-    addresses: &[Address],
-    gas_prices: &[U256],
+    data: &[u8], tx_segment_offset: usize, tx_offset_units: u64, flags: u8,
+    block_epoch: u64, addresses: &[Address], gas_prices: &[U256],
     sender_base_nonces: &[SenderBaseNonce],
     previous_blocks: &[Vec<SignedTransaction>],
 ) -> Result<(
@@ -68,7 +66,9 @@ pub(super) fn decode_tx_payload(
                 previous_blocks
                     .get(block_index)
                     .and_then(|b| b.get(tx_index))
-                    .ok_or_else(|| anyhow!("duplicate tx reference out of range"))?
+                    .ok_or_else(|| {
+                        anyhow!("duplicate tx reference out of range")
+                    })?
                     .clone(),
             );
             refs.push(Some((block_index, tx_index)));
@@ -90,8 +90,8 @@ pub(super) fn decode_tx_payload(
     Ok((out, refs, pos_rewards, unlock_events))
 }
 
-/// Decode a tag-3 PoS-reward item: `[3, [[address, pos_identifier, reward], ...],
-/// execution_epoch_hash]`. Mirrors production `PosRewardInfo`.
+/// Decode a tag-3 PoS-reward item: `[3, [[address, pos_identifier, reward],
+/// ...], execution_epoch_hash]`. Mirrors production `PosRewardInfo`.
 fn decode_pos_reward(item: &Rlp) -> Result<PosRewardEntry> {
     let rewards = item.at(1)?;
     let mut account_rewards = Vec::with_capacity(rewards.item_count()?);
@@ -125,10 +125,7 @@ fn decode_unlock_event(item: &Rlp) -> Result<UnlockEntry> {
 }
 
 fn decode_tx_item(
-    item: &Rlp,
-    block_epoch: u64,
-    addresses: &[Address],
-    gas_prices: &[U256],
+    item: &Rlp, block_epoch: u64, addresses: &[Address], gas_prices: &[U256],
     sender_base_nonces: &[SenderBaseNonce],
 ) -> Result<SignedTransaction> {
     let space_marker: u8 = item.val_at(0)?;
@@ -177,15 +174,8 @@ fn decode_tx_item(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_native_tx(
-    item: &Rlp,
-    type_id: u64,
-    sender: Address,
-    block_epoch: u64,
-    nonce: U256,
-    gas_price: U256,
-    priority_price: U256,
-    gas: U256,
-    action: Action,
+    item: &Rlp, type_id: u64, sender: Address, block_epoch: u64, nonce: U256,
+    gas_price: U256, priority_price: U256, gas: U256, action: Action,
     value: U256,
 ) -> Result<SignedTransaction> {
     let storage_limit = item.val_at(9)?;
@@ -237,15 +227,8 @@ fn decode_native_tx(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_ethereum_tx(
-    item: &Rlp,
-    type_id: u64,
-    sender: Address,
-    nonce: U256,
-    gas_price: U256,
-    priority_price: U256,
-    gas: U256,
-    action: Action,
-    value: U256,
+    item: &Rlp, type_id: u64, sender: Address, nonce: U256, gas_price: U256,
+    priority_price: U256, gas: U256, action: Action, value: U256,
 ) -> Result<SignedTransaction> {
     let data = item.val_at::<Vec<u8>>(9)?.into();
     let access_list = optional_list::<AccessListItem>(item, 10)?;
@@ -293,7 +276,9 @@ fn decode_ethereum_tx(
             value,
             data,
             access_list,
-            authorization_list: optional_list::<AuthorizationListItem>(item, 11)?,
+            authorization_list: optional_list::<AuthorizationListItem>(
+                item, 11,
+            )?,
         }),
         _ => return Err(anyhow!("unsupported ethereum tx type {type_id}")),
     };
@@ -321,7 +306,9 @@ fn decode_action(item: &Rlp, addresses: &[Address]) -> Result<Action> {
     }
 }
 
-fn optional_list<T: rlp::Decodable>(item: &Rlp, index: usize) -> Result<Vec<T>> {
+fn optional_list<T: rlp::Decodable>(
+    item: &Rlp, index: usize,
+) -> Result<Vec<T>> {
     if item.item_count()? > index {
         item.list_at(index).map_err(Into::into)
     } else {

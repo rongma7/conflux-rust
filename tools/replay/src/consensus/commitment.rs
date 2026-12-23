@@ -2,15 +2,14 @@
 //! deferred/finalized height math, and the bounded-memory windows.
 
 use super::Replayer;
-use cfxpack::packet::Block;
 use cfx_parameters::{
-    consensus::DEFERRED_STATE_EPOCH_COUNT, consensus_internal::REWARD_EPOCH_COUNT,
+    consensus::DEFERRED_STATE_EPOCH_COUNT,
+    consensus_internal::REWARD_EPOCH_COUNT,
 };
 use cfx_types::H256;
-use primitives::BlockHeaderBuilder;
-use primitives::receipt::BlockReceipts;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use cfxpack::packet::Block;
+use primitives::{receipt::BlockReceipts, BlockHeaderBuilder};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The commitment an epoch produces: the three roots we recompute and later
 /// compare (DEFERRED_STATE_EPOCH_COUNT epochs on) against the chain's pivot.
@@ -46,9 +45,11 @@ pub(super) fn compare_commitment(
 ) -> PrefixChecks {
     let expected_state_root_prefix = prefix4(pivot.deferred_state_root);
     let expected_receipts_root_prefix = prefix4(pivot.deferred_receipts_root);
-    let expected_logs_bloom_hash_prefix = prefix4(pivot.deferred_logs_bloom_hash);
+    let expected_logs_bloom_hash_prefix =
+        prefix4(pivot.deferred_logs_bloom_hash);
     PrefixChecks {
-        state_root_prefix_match: prefix4(deferred.state_root) == expected_state_root_prefix,
+        state_root_prefix_match: prefix4(deferred.state_root)
+            == expected_state_root_prefix,
         receipts_root_prefix_match: prefix4(deferred.receipts_root)
             == expected_receipts_root_prefix,
         logs_bloom_prefix_match: prefix4(deferred.logs_bloom_hash)
@@ -76,9 +77,7 @@ pub(super) fn deferred_commitment_height(height: u64) -> u64 {
 /// carries as its deferred commitment. Returns `None` if any needed
 /// commitment is missing from the map (caller treats as mismatch).
 pub(super) fn folded_blame_commitment(
-    commitments: &BTreeMap<u64, EpochCommitment>,
-    height: u64,
-    blame: u64,
+    commitments: &BTreeMap<u64, EpochCommitment>, height: u64, blame: u64,
 ) -> Option<EpochCommitment> {
     let mut state_roots = Vec::with_capacity(blame as usize + 1);
     let mut receipts_roots = Vec::with_capacity(blame as usize + 1);
@@ -94,9 +93,15 @@ pub(super) fn folded_blame_commitment(
     }
 
     Some(EpochCommitment {
-        state_root: BlockHeaderBuilder::compute_blame_state_root_vec_root(state_roots),
-        receipts_root: BlockHeaderBuilder::compute_blame_state_root_vec_root(receipts_roots),
-        logs_bloom_hash: BlockHeaderBuilder::compute_blame_state_root_vec_root(bloom_hashes),
+        state_root: BlockHeaderBuilder::compute_blame_state_root_vec_root(
+            state_roots,
+        ),
+        receipts_root: BlockHeaderBuilder::compute_blame_state_root_vec_root(
+            receipts_roots,
+        ),
+        logs_bloom_hash: BlockHeaderBuilder::compute_blame_state_root_vec_root(
+            bloom_hashes,
+        ),
     })
 }
 
@@ -130,9 +135,7 @@ mod tests {
     use super::*;
     use cfx_types::H256;
 
-    fn h(n: u64) -> H256 {
-        H256::from_low_u64_be(n)
-    }
+    fn h(n: u64) -> H256 { H256::from_low_u64_be(n) }
 
     fn commitment(n: u64) -> EpochCommitment {
         EpochCommitment {
@@ -152,9 +155,11 @@ mod tests {
 
         let folded = folded_blame_commitment(&map, 10, 1).unwrap();
 
-        let expected_state = BlockHeaderBuilder::compute_blame_state_root_vec_root(
-            vec![commitment(5).state_root, commitment(4).state_root],
-        );
+        let expected_state =
+            BlockHeaderBuilder::compute_blame_state_root_vec_root(vec![
+                commitment(5).state_root,
+                commitment(4).state_root,
+            ]);
         assert_eq!(folded.state_root, expected_state);
     }
 
@@ -180,7 +185,8 @@ mod tests {
         // Both map to the same key (0), so the fold gets [c(0), c(0)].
         map.insert(0, commitment(0));
         let folded = folded_blame_commitment(&map, 3, 1);
-        // height=3, j=0 → deferred_height=3-5=0 (saturated). j=1 → h=2, deferred=0.
+        // height=3, j=0 → deferred_height=3-5=0 (saturated). j=1 → h=2,
+        // deferred=0.
         assert!(folded.is_some());
     }
 

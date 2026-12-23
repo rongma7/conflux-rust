@@ -8,17 +8,19 @@ use cfx_config::Configuration;
 use cfx_executor::machine::{Machine, VmFactory};
 use cfx_parameters::genesis::GENESIS_ACCOUNT_ADDRESS;
 use cfx_state_engine::{BoundaryEpoch, StateEngine};
-use cfx_state_trie::delta_key::{delta_mpt_padding, storage_key_from_delta_mpt_key};
+use cfx_state_trie::delta_key::{
+    delta_mpt_padding, storage_key_from_delta_mpt_key,
+};
 use cfx_storage::StorageEngine;
 use cfx_types::{Space, H256, U256};
-use keccak_hash::keccak;
-use primitives::{StateRoot, NULL_EPOCH};
 use cfxcore::{
     consensus::pos_handler::read_initial_nodes_from_file,
     genesis_block::{self, genesis_block},
     NodeType,
 };
 use clap::{Arg, ArgAction, Command};
+use keccak_hash::keccak;
+use primitives::{StateRoot, NULL_EPOCH};
 use secret_store::SecretStore;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -64,8 +66,7 @@ impl Replayer {
                 .map_err(|e| anyhow!("open the state engine: {e}"))?;
 
         let genesis_accounts = load_genesis_accounts(&conf)?;
-        let initial_nodes = if conf.raw_conf.pos_reference_enable_height == 0
-        {
+        let initial_nodes = if conf.raw_conf.pos_reference_enable_height == 0 {
             Some(
                 read_initial_nodes_from_file(
                     conf.raw_conf.pos_initial_nodes_path.as_str(),
@@ -132,7 +133,10 @@ impl Replayer {
             ck.snapshot_epoch_count,
             n
         );
-        ensure!(height >= 2 * n && height % n == 0, "height {height} is not a boundary past the second period");
+        ensure!(
+            height >= 2 * n && height % n == 0,
+            "height {height} is not a boundary past the second period"
+        );
 
         let lr = &ck.last_root;
         let state_root = StateRoot {
@@ -141,13 +145,17 @@ impl Replayer {
             delta_root: lr.delta_root,
         };
         let root_hash = state_root.compute_state_root_hash();
-        ensure!(root_hash == lr.state_root_hash, "the last root does not hash to its state root");
+        ensure!(
+            root_hash == lr.state_root_hash,
+            "the last root does not hash to its state root"
+        );
         ensure!(
             root_hash == ck.previous_state_root.state_root_hash,
             "the last root is not the previous state root"
         );
         ensure!(
-            ck.commitments.get(&height).map(|c| c.state_root) == Some(root_hash),
+            ck.commitments.get(&height).map(|c| c.state_root)
+                == Some(root_hash),
             "the commitment at {height} is not the last root"
         );
         ensure!(
@@ -160,7 +168,10 @@ impl Replayer {
             let key = storage_key_from_delta_mpt_key(raw).to_key_bytes();
             delta.insert(key, v.clone().filter(|v| !v.is_empty()));
         }
-        ensure!(delta.len() == ck.intermediate.len(), "two padded keys decode to one key");
+        ensure!(
+            delta.len() == ck.intermediate.len(),
+            "two padded keys decode to one key"
+        );
 
         // The boundaries below may come with the previous state root; where
         // the writer left them out (zero, or the null epoch minimal-mpt puts
@@ -200,7 +211,8 @@ impl Replayer {
         // The padding of the next period, which the checkpoint has already
         // moved to, is derived from the snapshot root the import built.
         ensure!(
-            *delta_mpt_padding(&snapshot_root, &lr.delta_root) == ck.delta_padding,
+            *delta_mpt_padding(&snapshot_root, &lr.delta_root)
+                == ck.delta_padding,
             "the imported snapshot has root {:?}, not the one the checkpoint \
              pads the next period with",
             snapshot_root
@@ -279,8 +291,12 @@ fn load_genesis_accounts(
     }
     if let Some(file) = core {
         accounts.extend(
-            genesis_block::load_secrets_file(file, &secret_store, Space::Native)
-                .map_err(|e| anyhow!("load genesis secrets: {e}"))?,
+            genesis_block::load_secrets_file(
+                file,
+                &secret_store,
+                Space::Native,
+            )
+            .map_err(|e| anyhow!("load genesis secrets: {e}"))?,
         );
     }
     if let Some(file) = evm {

@@ -1103,7 +1103,10 @@ fn import_at_a_boundary_continues_the_chain() {
     let state: Vec<(Vec<u8>, Box<[u8]>)> = {
         let view = a
             .clone()
-            .open_state(StorageVersion::Epoch(chain[b - n].0), OpenOptions::new())
+            .open_state(
+                StorageVersion::Epoch(chain[b - n].0),
+                OpenOptions::new(),
+            )
             .unwrap()
             .unwrap();
         let mut kvs: Vec<_> = view
@@ -1153,14 +1156,21 @@ fn import_at_a_boundary_continues_the_chain() {
         };
         let got = c
             .clone()
-            .commit(StorageVersion::Epoch(chain[h - 1].0), changeset.clone(), meta)
+            .commit(
+                StorageVersion::Epoch(chain[h - 1].0),
+                changeset.clone(),
+                meta,
+            )
             .unwrap_or_else(|e| panic!("height {}: {:?}", h, e));
         assert_eq!(&got, root, "height {}", h);
     }
     let everything = |e: &Arc<StateEngine>| {
         let view = e
             .clone()
-            .open_state(StorageVersion::Epoch(chain[7 * n].0), OpenOptions::new())
+            .open_state(
+                StorageVersion::Epoch(chain[7 * n].0),
+                OpenOptions::new(),
+            )
             .unwrap()
             .unwrap();
         let mut kvs: Vec<_> = view

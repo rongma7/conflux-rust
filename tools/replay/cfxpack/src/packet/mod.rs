@@ -65,11 +65,11 @@ pub struct PosRewardAccount {
 }
 
 /// A PoS interest distribution event, mirroring production `PosRewardInfo`
-/// (`crates/cfxcore/types/.../block_data_types.rs`). The extractor reads it from
-/// the PoW `reward_by_pos_epoch` CF and attributes it to the PoW epoch whose
-/// pivot hash equals `execution_epoch_hash`; it is carried in that epoch's last
-/// block's tx segment (tag-3 item) and applied at epoch settlement. See
-/// DESIGN.md §8.8.
+/// (`crates/cfxcore/types/.../block_data_types.rs`). The extractor reads it
+/// from the PoW `reward_by_pos_epoch` CF and attributes it to the PoW epoch
+/// whose pivot hash equals `execution_epoch_hash`; it is carried in that
+/// epoch's last block's tx segment (tag-3 item) and applied at epoch
+/// settlement. See DESIGN.md §8.8.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PosRewardEntry {
     pub account_rewards: Vec<PosRewardAccount>,
@@ -112,22 +112,23 @@ pub struct Block {
     pub base_reward: U256,
     pub transactions: Vec<SignedTransaction>,
     pub transaction_refs: Vec<Option<(usize, usize)>>,
-    /// PoS interest distributions attributed to this block's epoch (DESIGN §8.8).
-    /// Populated by the decoder from tag-3 tx-segment items; the executor applies
-    /// them at epoch settlement. `serde(skip)`: applied at execution time and
-    /// never needed afterwards, so it is not persisted in the resume checkpoint —
-    /// this keeps the checkpoint binary format unchanged (old checkpoints still
-    /// load).
+    /// PoS interest distributions attributed to this block's epoch (DESIGN
+    /// §8.8). Populated by the decoder from tag-3 tx-segment items; the
+    /// executor applies them at epoch settlement. `serde(skip)`: applied
+    /// at execution time and never needed afterwards, so it is not
+    /// persisted in the resume checkpoint — this keeps the checkpoint
+    /// binary format unchanged (old checkpoints still load).
     #[serde(skip)]
     pub pos_rewards: Vec<PosRewardEntry>,
     /// PoS node unlock events attributed to this block's epoch (DESIGN §8.8).
-    /// Populated by the decoder from tag-4 tx-segment items; the executor calls
-    /// `update_pos_status` to adjust `TotalPosStaking`.
+    /// Populated by the decoder from tag-4 tx-segment items; the executor
+    /// calls `update_pos_status` to adjust `TotalPosStaking`.
     #[serde(skip)]
     pub unlock_events: Vec<UnlockEntry>,
     /// PoS view number derived from this block's `pos_reference`. Not part of
-    /// the wire format: populated by the decoder from the Packet's `pos_entries`
-    /// table, or by the extractor from the PoS DB. `None` before PoS activation.
+    /// the wire format: populated by the decoder from the Packet's
+    /// `pos_entries` table, or by the extractor from the PoS DB. `None`
+    /// before PoS activation.
     #[serde(skip)]
     pub pos_view: Option<u64>,
 }
@@ -224,11 +225,16 @@ mod tests {
         assert_eq!(decoded.blocks[1].height, 45);
         assert_eq!(decoded.blocks[1].epoch, 45);
         assert_eq!(decoded.blocks[1].pos_view, Some(7));
-        let reencoded = encode_packet(&decoded).expect("reencode decoded packet");
+        let reencoded =
+            encode_packet(&decoded).expect("reencode decoded packet");
         assert_eq!(reencoded, packet);
-        let reencoded_report = verify_packet(&reencoded).expect("verify reencoded packet");
+        let reencoded_report =
+            verify_packet(&reencoded).expect("verify reencoded packet");
         assert_eq!(reencoded_report.block_count, report.block_count);
-        assert_eq!(reencoded_report.transaction_items, report.transaction_items);
+        assert_eq!(
+            reencoded_report.transaction_items,
+            report.transaction_items
+        );
     }
 
     #[test]
@@ -304,11 +310,14 @@ mod tests {
             primitives::transaction::Transaction::Native(native) => {
                 assert_eq!(*native.epoch_height(), 900);
             }
-            primitives::transaction::Transaction::Ethereum(_) => panic!("expected native tx"),
+            primitives::transaction::Transaction::Ethereum(_) => {
+                panic!("expected native tx")
+            }
         }
         let reencoded = encode_packet(&decoded).expect("reencode tx packet");
         assert_eq!(reencoded, packet);
-        let reencoded_report = verify_packet(&reencoded).expect("verify reencoded tx packet");
+        let reencoded_report =
+            verify_packet(&reencoded).expect("verify reencoded tx packet");
         assert_eq!(reencoded_report.transaction_blocks, 1);
         assert_eq!(reencoded_report.transaction_items, 1);
     }
@@ -376,7 +385,8 @@ mod tests {
         assert_eq!(decoded.blocks[0].unlock_events[0].unlocked, 100);
         assert_eq!(decoded.blocks[0].unlock_events[1].unlocked, 50);
 
-        let reencoded = encode_packet(&decoded).expect("reencode unlock packet");
+        let reencoded =
+            encode_packet(&decoded).expect("reencode unlock packet");
         assert_eq!(reencoded, packet);
     }
 
@@ -424,7 +434,8 @@ mod tests {
         let packet = encode_packet(&raw).expect("encode blamed packet");
         let decoded = decode_packet(&packet).expect("decode blamed packet");
         assert_eq!(decoded.blocks[0].flags & FLAG_BLAMED, FLAG_BLAMED);
-        let reencoded = encode_packet(&decoded).expect("reencode blamed packet");
+        let reencoded =
+            encode_packet(&decoded).expect("reencode blamed packet");
         assert_eq!(reencoded, packet);
     }
 }

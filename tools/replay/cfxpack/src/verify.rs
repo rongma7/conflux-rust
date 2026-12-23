@@ -1,8 +1,8 @@
 use crate::{
     codec::{read_u32_le, read_u64_le, read_uleb128},
     packet::{
-        FLAG_HAS_TRANSACTIONS, FLAG_TX_COMPRESSED, HEADER_FIXED_LEN, HEADER_LEN,
-        HEADER_OFFSET_COUNT,
+        FLAG_HAS_TRANSACTIONS, FLAG_TX_COMPRESSED, HEADER_FIXED_LEN,
+        HEADER_LEN, HEADER_OFFSET_COUNT,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -54,7 +54,8 @@ pub fn verify_packet(data: &[u8]) -> Result<VerifyReport> {
         block_header_offset + 4 + bitmap_len <= block_body_offset,
         "block extension bitmap exceeds block body offset"
     );
-    let bitmap = &data[block_header_offset + 4..block_header_offset + 4 + bitmap_len];
+    let bitmap =
+        &data[block_header_offset + 4..block_header_offset + 4 + bitmap_len];
 
     let prefix_size = block_prefix_size as usize;
     let prefix_total = block_count
@@ -91,12 +92,8 @@ pub fn verify_packet(data: &[u8]) -> Result<VerifyReport> {
 /// Reassemble each block's full record from its fixed-size prefix plus, for the
 /// records the extension bitmap marks, its overflow tail.
 fn collect_block_records(
-    data: &[u8],
-    block_body_offset: usize,
-    tx_segment_offset: usize,
-    block_count: usize,
-    prefix_size: usize,
-    bitmap: &[u8],
+    data: &[u8], block_body_offset: usize, tx_segment_offset: usize,
+    block_count: usize, prefix_size: usize, bitmap: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
     let mut overflow_offset = block_body_offset + block_count * prefix_size;
     let mut block_records = Vec::with_capacity(block_count);
@@ -110,7 +107,9 @@ fn collect_block_records(
                 overflow_offset + len <= tx_segment_offset,
                 "block overflow exceeds tx segment"
             );
-            record.extend_from_slice(&data[overflow_offset..overflow_offset + len]);
+            record.extend_from_slice(
+                &data[overflow_offset..overflow_offset + len],
+            );
             overflow_offset += len;
         }
         block_records.push(record);
@@ -126,9 +125,7 @@ fn collect_block_records(
 /// block record to its tx segment offset and reading the (possibly compressed)
 /// RLP payload's item count.
 fn count_transactions(
-    data: &[u8],
-    block_records: &[Vec<u8>],
-    tx_segment_offset: usize,
+    data: &[u8], block_records: &[Vec<u8>], tx_segment_offset: usize,
 ) -> Result<(u32, u32)> {
     let mut transaction_blocks = 0u32;
     let mut transaction_items = 0u32;
@@ -167,7 +164,8 @@ fn count_transactions(
             payload.to_vec()
         };
         let rlp = rlp::Rlp::new(&decoded);
-        transaction_items += rlp.item_count().context("decode tx payload RLP")? as u32;
+        transaction_items +=
+            rlp.item_count().context("decode tx payload RLP")? as u32;
     }
     Ok((transaction_blocks, transaction_items))
 }
@@ -180,7 +178,9 @@ fn read_offsets(data: &[u8]) -> Result<[usize; HEADER_OFFSET_COUNT]> {
     Ok(offsets)
 }
 
-fn ensure_offsets(offsets: &[usize; HEADER_OFFSET_COUNT], len: usize) -> Result<()> {
+fn ensure_offsets(
+    offsets: &[usize; HEADER_OFFSET_COUNT], len: usize,
+) -> Result<()> {
     let mut previous = HEADER_LEN;
     for offset in offsets {
         ensure!(*offset >= previous, "offset table is not monotonic");

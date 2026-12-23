@@ -6,10 +6,10 @@
 
 use super::Replayer;
 use anyhow::{anyhow, ensure, Context, Result};
-use cfxpack::packet::{Block, FLAG_ZERO_TOTAL_REWARD};
 use cfx_executor::state::State;
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
 use cfx_types::{Address, AddressSpaceUtil, H256, U256};
+use cfxpack::packet::{Block, FLAG_ZERO_TOTAL_REWARD};
 use primitives::receipt::BlockReceipts;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -40,8 +40,11 @@ impl Replayer {
             .executed_epochs_by_height
             .get(&reward_height)
             .ok_or_else(|| {
-                anyhow!("missing reward execution data for height {}", reward_height)
-            })?;
+            anyhow!(
+                "missing reward execution data for height {}",
+                reward_height
+            )
+        })?;
         self.process_rewards_and_fees(
             state,
             &reward_epoch.blocks,
@@ -53,8 +56,7 @@ impl Replayer {
 
     fn process_rewards_and_fees(
         &self, state: &mut State, blocks: &[Block],
-        receipts: &[Arc<BlockReceipts>], end_block_number: u64,
-        pivot: &Block,
+        receipts: &[Arc<BlockReceipts>], end_block_number: u64, pivot: &Block,
     ) -> Result<()> {
         let spec = self.machine.spec(end_block_number, pivot.height);
         let mut total_base_reward = U256::zero();

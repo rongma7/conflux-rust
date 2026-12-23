@@ -11,14 +11,14 @@
 //! across the split `impl` blocks, so only free items cross module lines.
 
 use anyhow::{ensure, Result};
-use cfxpack::{
-    decode::decode_packet_ext,
-    packet::{Block, Packet, FLAG_BLAMED, FLAG_PIVOT, FLAG_SKIPPED_EXECUTION},
-};
 use cfx_config::Configuration;
 use cfx_executor::machine::Machine;
 use cfx_state_engine::StateEngine;
 use cfx_types::H256;
+use cfxpack::{
+    decode::decode_packet_ext,
+    packet::{Block, Packet, FLAG_BLAMED, FLAG_PIVOT, FLAG_SKIPPED_EXECUTION},
+};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 
@@ -110,9 +110,9 @@ impl Replayer {
         ensure!(!input.blocks.is_empty(), "packet has no blocks");
         // Strip the epoch skipped-set blocks once, here at the input boundary.
         // Consensus never executes, numbers, rewards, or receipts them — they
-        // are carried in the packet only for transaction recycling — so the rest
-        // of the executor only ever sees the executed set and never has to
-        // re-check the skipped flag.
+        // are carried in the packet only for transaction recycling — so the
+        // rest of the executor only ever sees the executed set and
+        // never has to re-check the skipped flag.
         let blocks: Vec<&Block> = input
             .blocks
             .iter()
@@ -137,10 +137,8 @@ impl Replayer {
         }
 
         let block_count = blocks.len();
-        let transaction_count = blocks
-            .iter()
-            .map(|block| block.transactions.len())
-            .sum();
+        let transaction_count =
+            blocks.iter().map(|block| block.transactions.len()).sum();
         Ok(RunReport {
             epoch_count: epochs.len(),
             block_count,
@@ -162,7 +160,6 @@ impl Replayer {
             epochs,
         })
     }
-
 }
 
 impl Drop for Replayer {

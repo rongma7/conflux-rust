@@ -2,10 +2,12 @@
 //! interned tables, and fixed-size block prefix records are decoded here; the
 //! transaction segment is decoded in [`tx`].
 
-use crate::codec::{read_qc5e, read_qc8, read_u32_le, read_u64_le, read_uleb128};
-use crate::packet::{
-    Block, Packet, PosLookupEntry, SenderBaseNonce, FLAG_HAS_TRANSACTIONS, FLAG_PIVOT,
-    HEADER_FIXED_LEN, HEADER_LEN, HEADER_OFFSET_COUNT,
+use crate::{
+    codec::{read_qc5e, read_qc8, read_u32_le, read_u64_le, read_uleb128},
+    packet::{
+        Block, Packet, PosLookupEntry, SenderBaseNonce, FLAG_HAS_TRANSACTIONS,
+        FLAG_PIVOT, HEADER_FIXED_LEN, HEADER_LEN, HEADER_OFFSET_COUNT,
+    },
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use cfx_types::{Address, H256, U256};
@@ -18,7 +20,9 @@ pub fn decode_packet(data: &[u8]) -> Result<Packet> {
     decode_packet_ext(data, u64::MAX)
 }
 
-pub fn decode_packet_ext(data: &[u8], pos_reference_enable_height: u64) -> Result<Packet> {
+pub fn decode_packet_ext(
+    data: &[u8], pos_reference_enable_height: u64,
+) -> Result<Packet> {
     ensure!(data.len() >= HEADER_LEN, "packet shorter than header");
     let prev_last_hash = H256::from_slice(&data[0..32]);
     let prev_last_deferred_state_root = H256::from_slice(&data[32..64]);
@@ -38,11 +42,17 @@ pub fn decode_packet_ext(data: &[u8], pos_reference_enable_height: u64) -> Resul
     let addresses = decode_addresses(&data[offsets[0]..offsets[1]])?;
     let pos_entries = decode_pos_entries(&data[offsets[1]..offsets[2]])?;
     let difficulties = decode_u256_table(&data[offsets[2]..offsets[3]])?;
-    let sender_base_nonces = decode_sender_base_nonces(&data[offsets[3]..offsets[4]])?;
+    let sender_base_nonces =
+        decode_sender_base_nonces(&data[offsets[3]..offsets[4]])?;
     let gas_prices = decode_u256_table(&data[offsets[4]..offsets[5]])?;
 
-    let block_records =
-        decode_block_records(data, offsets[5], offsets[6], offsets[7], block_prefix_size)?;
+    let block_records = decode_block_records(
+        data,
+        offsets[5],
+        offsets[6],
+        offsets[7],
+        block_prefix_size,
+    )?;
     let mut blocks = Vec::with_capacity(block_records.len());
     let mut decoded_txs = Vec::<Vec<SignedTransaction>>::new();
     for (index, record) in block_records.iter().enumerate() {
@@ -61,19 +71,22 @@ pub fn decode_packet_ext(data: &[u8], pos_reference_enable_height: u64) -> Resul
     }
     assign_epoch_from_pivots(&mut blocks)?;
 
-    for (index, (record, block)) in block_records.iter().zip(blocks.iter_mut()).enumerate() {
+    for (index, (record, block)) in
+        block_records.iter().zip(blocks.iter_mut()).enumerate()
+    {
         if block.flags & FLAG_HAS_TRANSACTIONS != 0 {
-            let (transactions, transaction_refs, pos_rewards, unlock_events) = decode_tx_payload(
-                data,
-                offsets[7],
-                record.tx_offset_units,
-                block.flags,
-                block.epoch,
-                &addresses,
-                &gas_prices,
-                &sender_base_nonces,
-                &decoded_txs[..index],
-            )?;
+            let (transactions, transaction_refs, pos_rewards, unlock_events) =
+                decode_tx_payload(
+                    data,
+                    offsets[7],
+                    record.tx_offset_units,
+                    block.flags,
+                    block.epoch,
+                    &addresses,
+                    &gas_prices,
+                    &sender_base_nonces,
+                    &decoded_txs[..index],
+                )?;
             block.transactions = transactions;
             block.transaction_refs = transaction_refs;
             block.pos_rewards = pos_rewards;
@@ -106,21 +119,17 @@ struct DecodedRecord {
 impl std::ops::Deref for DecodedRecord {
     type Target = [u8];
 
-    fn deref(&self) -> &Self::Target {
-        &self.bytes
-    }
+    fn deref(&self) -> &Self::Target { &self.bytes }
 }
 
 fn decode_block_records(
-    data: &[u8],
-    block_header_offset: usize,
-    block_body_offset: usize,
-    tx_segment_offset: usize,
-    prefix_size: usize,
+    data: &[u8], block_header_offset: usize, block_body_offset: usize,
+    tx_segment_offset: usize, prefix_size: usize,
 ) -> Result<Vec<DecodedRecord>> {
     let block_count = read_u32_le(data, block_header_offset)? as usize;
     let bitmap_len = block_count.div_ceil(8);
-    let bitmap = &data[block_header_offset + 4..block_header_offset + 4 + bitmap_len];
+    let bitmap =
+        &data[block_header_offset + 4..block_header_offset + 4 + bitmap_len];
     let prefix_total = block_count
         .checked_mul(prefix_size)
         .context("block prefix size overflow")?;
@@ -140,7 +149,9 @@ fn decode_block_records(
                 overflow_offset + len <= tx_segment_offset,
                 "block overflow exceeds tx segment"
             );
-            bytes.extend_from_slice(&data[overflow_offset..overflow_offset + len]);
+            bytes.extend_from_slice(
+                &data[overflow_offset..overflow_offset + len],
+            );
             overflow_offset += len;
         }
         let tx_offset_units = peek_tx_offset_units(&bytes)?;
@@ -153,14 +164,9 @@ fn decode_block_records(
 }
 
 fn decode_block_record(
-    record: &[u8],
-    index: usize,
-    min_timestamp: u64,
-    min_height: u64,
-    min_pos_height: u64,
-    pos_reference_enable_height: u64,
-    addresses: &[Address],
-    difficulties: &[U256],
+    record: &[u8], index: usize, min_timestamp: u64, min_height: u64,
+    min_pos_height: u64, pos_reference_enable_height: u64,
+    addresses: &[Address], difficulties: &[U256],
 ) -> Result<Block> {
     ensure!(record.len() >= 45, "block record too short");
     let hash = H256::from_slice(&record[0..32]);
@@ -169,9 +175,11 @@ fn decode_block_record(
     let deferred_logs_bloom_hash = h256_prefix(&record[40..44]);
     let flags = record[44];
     let mut offset = 45;
-    let author = table_get(addresses, read_uleb128(record, &mut offset)? as usize)?;
+    let author =
+        table_get(addresses, read_uleb128(record, &mut offset)? as usize)?;
     let timestamp = min_timestamp + read_uleb128(record, &mut offset)?;
-    let difficulty = table_get(difficulties, read_uleb128(record, &mut offset)? as usize)?;
+    let difficulty =
+        table_get(difficulties, read_uleb128(record, &mut offset)? as usize)?;
     let gas_limit = read_qc5e(record, &mut offset)?.gas_limit();
     let base_price_core = read_qc5e(record, &mut offset)?.base_price(false);
     let base_price_espace = read_qc5e(record, &mut offset)?.base_price(true);
@@ -341,7 +349,9 @@ fn read_offsets(data: &[u8]) -> Result<[usize; HEADER_OFFSET_COUNT]> {
     Ok(offsets)
 }
 
-fn ensure_offsets(offsets: &[usize; HEADER_OFFSET_COUNT], len: usize) -> Result<()> {
+fn ensure_offsets(
+    offsets: &[usize; HEADER_OFFSET_COUNT], len: usize,
+) -> Result<()> {
     let mut previous = HEADER_LEN;
     for offset in offsets {
         ensure!(*offset >= previous, "offset table is not monotonic");

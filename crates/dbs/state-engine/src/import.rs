@@ -90,7 +90,11 @@ impl StateEngine {
         let _serial = self.commit_lock.lock();
         // A fresh engine has the empty snapshot of the first two periods
         // and at most the genesis.
-        if self.snapshots.version_ids().iter().any(|v| *v != NULL_EPOCH)
+        if self
+            .snapshots
+            .version_ids()
+            .iter()
+            .any(|v| *v != NULL_EPOCH)
             || self.tables.read().records.values().any(|r| r.height > 0)
         {
             return Err(err("import: the engine already holds epochs"));

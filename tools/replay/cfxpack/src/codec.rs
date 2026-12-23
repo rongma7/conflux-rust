@@ -35,8 +35,9 @@ pub fn put_uleb128(out: &mut Vec<u8>, mut value: u64) {
 
 /// ZigZag-map a signed integer onto an unsigned one so that small-magnitude
 /// values of either sign stay small after encoding: `0,-1,1,-2,2 → 0,1,2,3,4`.
-/// Used to carry a *signed* offset (e.g. `epoch_height − block_epoch`, which may
-/// be negative) through an unsigned channel (RLP `u64`) without losing the sign.
+/// Used to carry a *signed* offset (e.g. `epoch_height − block_epoch`, which
+/// may be negative) through an unsigned channel (RLP `u64`) without losing the
+/// sign.
 pub fn zigzag_encode(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
@@ -156,7 +157,9 @@ pub fn put_qc8(out: &mut Vec<u8>, value: U256) -> Result<()> {
     bail!("qc8 value exceeds 86 bits: {}", value)
 }
 
-pub fn put_qc5e(out: &mut Vec<u8>, value: U256, enum_value: Option<u8>) -> Result<()> {
+pub fn put_qc5e(
+    out: &mut Vec<u8>, value: U256, enum_value: Option<u8>,
+) -> Result<()> {
     if let Some(v) = enum_value {
         ensure!(v < 64, "qc5e enum value out of range");
         out.push(v);
@@ -165,7 +168,9 @@ pub fn put_qc5e(out: &mut Vec<u8>, value: U256, enum_value: Option<u8>) -> Resul
     let bytes = u256_to_be(value);
     let first_non_zero = bytes.iter().position(|b| *b != 0).unwrap_or(32);
     let compact = &bytes[first_non_zero..];
-    for (mode, total_len, max_bits) in [(1u8, 5usize, 38usize), (2, 6, 46), (3, 7, 54)] {
+    for (mode, total_len, max_bits) in
+        [(1u8, 5usize, 38usize), (2, 6, 46), (3, 7, 54)]
+    {
         if bit_len(compact) <= max_bits {
             let mut payload = vec![0u8; total_len];
             let copy_start = total_len - compact.len();
@@ -206,9 +211,7 @@ pub fn qc5e_base_price_enum(value: U256, espace: bool) -> Option<u8> {
     }
 }
 
-pub fn u256_to_be(value: U256) -> [u8; 32] {
-    value.to_big_endian()
-}
+pub fn u256_to_be(value: U256) -> [u8; 32] { value.to_big_endian() }
 
 fn bit_len(bytes: &[u8]) -> usize {
     if bytes.is_empty() {

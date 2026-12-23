@@ -1,5 +1,6 @@
-//! CLI entry: parse args, arm the profiler, map to a `DriverConfig`, and run the
-//! driver. No replay logic lives here — it is a thin shell over the library.
+//! CLI entry: parse args, arm the profiler, map to a `DriverConfig`, and run
+//! the driver. No replay logic lives here — it is a thin shell over the
+//! library.
 
 use anyhow::Result;
 use cfx_replay::driver::{self, DriverConfig};

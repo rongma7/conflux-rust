@@ -6,10 +6,12 @@
 //! feed and when to persist/stop*. It is decoupled from the CLI and takes a
 //! plain [`DriverConfig`], so it can be driven from a test or another tool.
 
-use crate::consensus::{Config, Replayer};
-use crate::report::{
-    accumulate, finish_verdict, print_single_report, report_mismatches,
-    ProgressLogger, StreakTracker, Totals,
+use crate::{
+    consensus::{Config, Replayer},
+    report::{
+        accumulate, finish_verdict, print_single_report, report_mismatches,
+        ProgressLogger, StreakTracker, Totals,
+    },
 };
 use anyhow::{Context, Result};
 use cfxpack::container;
@@ -74,7 +76,12 @@ fn run_single(replayer: &mut Replayer, cfg: &DriverConfig) -> Result<()> {
     let packet = read_container(&cfg.input)?;
     let report = replayer.execute_packet(&packet)?;
     print_single_report(&report);
-    report_mismatches(&report.epochs, cfg.verbose_epochs, cfg.max_mismatches, &mut 0);
+    report_mismatches(
+        &report.epochs,
+        cfg.verbose_epochs,
+        cfg.max_mismatches,
+        &mut 0,
+    );
     let mut streak = StreakTracker::default();
     for epoch in &report.epochs {
         streak.observe(epoch);
@@ -113,7 +120,11 @@ fn process_group(
 
     tracker.groups_done += 1;
     tracker.progress.maybe_log(
-        end_epoch, last_block_ts, tracker.groups_done, &tracker.totals, &tracker.streak,
+        end_epoch,
+        last_block_ts,
+        tracker.groups_done,
+        &tracker.totals,
+        &tracker.streak,
     );
     if tracker.streak.longest_run() > cfg.anomaly_streak {
         return Ok(true);
@@ -146,9 +157,20 @@ fn run_packed_dir(
             if end_epoch <= resume_height {
                 continue;
             }
-            container::validate_contiguity(start_epoch, &mut next_expected_epoch, resume_height)?;
+            container::validate_contiguity(
+                start_epoch,
+                &mut next_expected_epoch,
+                resume_height,
+            )?;
             next_expected_epoch = Some(end_epoch + 1);
-            let early_stop = process_group(&mut tracker, replayer, cfg, &data[offset..offset + length], start_epoch, end_epoch)?;
+            let early_stop = process_group(
+                &mut tracker,
+                replayer,
+                cfg,
+                &data[offset..offset + length],
+                start_epoch,
+                end_epoch,
+            )?;
             if early_stop {
                 return print_summary_and_verdict(&files, &tracker, cfg);
             }

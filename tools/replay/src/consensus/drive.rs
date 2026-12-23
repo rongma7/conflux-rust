@@ -2,11 +2,16 @@
 //! transactions, apply the pre-execution chain hooks, recompute the epoch's
 //! roots, and compare them against the chain.
 
-use super::commitment::{compare_commitment, deferred_commitment_height, folded_blame_commitment};
-use super::{EpochCommitment, EpochReport, ExecutedEpoch, Replayer, FLAG_BLAMED};
+use super::{
+    commitment::{
+        compare_commitment, deferred_commitment_height, folded_blame_commitment,
+    },
+    EpochCommitment, EpochReport, ExecutedEpoch, Replayer, FLAG_BLAMED,
+};
 use anyhow::{anyhow, Context, Result};
-use cfxpack::packet::Block;
-use cfx_execute_helper::{observer::Observer, tx_outcome::make_process_tx_outcome};
+use cfx_execute_helper::{
+    observer::Observer, tx_outcome::make_process_tx_outcome,
+};
 use cfx_executor::{
     executive::{ExecutiveContext, TransactOptions, TransactSettings},
     internal_contract::{
@@ -19,6 +24,7 @@ use cfx_storage::{StateConfirmedView, StorageEngine};
 use cfx_types::{SpaceMap, H256, U256};
 use cfx_vm_types::Env;
 use cfxcore::verification::compute_receipts_root;
+use cfxpack::packet::Block;
 use primitives::{receipt::BlockReceipts, BlockHeaderBuilder};
 use std::sync::Arc;
 
@@ -69,7 +75,8 @@ impl Replayer {
         // PoS unlock + interest distribution (DESIGN §8.8): mirror production
         // `process_pos_interest` which first processes unlock events (adjusting
         // TotalPosStaking), then distributes interest. Order matters because
-        // inc_distributable_pos_interest (called per-block) reads TotalPosStaking.
+        // inc_distributable_pos_interest (called per-block) reads
+        // TotalPosStaking.
         for entry in &pivot.unlock_events {
             update_pos_status(&mut state, entry.identifier, entry.unlocked)
                 .context("apply pos unlock")?;
@@ -106,12 +113,14 @@ impl Replayer {
         let blame = pivot.blame;
 
         // Three-way dispatch:
-        //  1) FLAG_BLAMED → skip comparison entirely (header commitment is garbage)
+        //  1) FLAG_BLAMED → skip comparison entirely (header commitment is
+        //     garbage)
         //  2) blame == 0 → direct prefix comparison (existing path)
         //  3) blame > 0  → fold-verify the aggregate root
         let (checks, blamed_skipped, fold_verified) = if blamed {
-            // Blamed pivot — no comparison, all "match" fields are vacuously true
-            // so they don't count as mismatches in the streak tracker.
+            // Blamed pivot — no comparison, all "match" fields are vacuously
+            // true so they don't count as mismatches in the streak
+            // tracker.
             let checks = super::commitment::PrefixChecks {
                 expected_state_root_prefix: [0; 4],
                 expected_receipts_root_prefix: [0; 4],
@@ -134,9 +143,15 @@ impl Replayer {
                 None => {
                     // Missing commitment for fold — treat as mismatch.
                     super::commitment::PrefixChecks {
-                        expected_state_root_prefix: prefix4_block(pivot.deferred_state_root),
-                        expected_receipts_root_prefix: prefix4_block(pivot.deferred_receipts_root),
-                        expected_logs_bloom_hash_prefix: prefix4_block(pivot.deferred_logs_bloom_hash),
+                        expected_state_root_prefix: prefix4_block(
+                            pivot.deferred_state_root,
+                        ),
+                        expected_receipts_root_prefix: prefix4_block(
+                            pivot.deferred_receipts_root,
+                        ),
+                        expected_logs_bloom_hash_prefix: prefix4_block(
+                            pivot.deferred_logs_bloom_hash,
+                        ),
                         state_root_prefix_match: false,
                         receipts_root_prefix_match: false,
                         logs_bloom_prefix_match: false,
@@ -222,13 +237,13 @@ impl Replayer {
             expected_receipts_root_prefix: checks.expected_receipts_root_prefix,
             receipts_root_prefix_match: checks.receipts_root_prefix_match,
             computed_logs_bloom_hash,
-            expected_logs_bloom_hash_prefix: checks.expected_logs_bloom_hash_prefix,
+            expected_logs_bloom_hash_prefix: checks
+                .expected_logs_bloom_hash_prefix,
             logs_bloom_prefix_match: checks.logs_bloom_prefix_match,
             blamed_skipped,
             fold_verified,
         })
     }
-
 }
 
 fn prefix4_block(hash: H256) -> [u8; 4] {
@@ -266,7 +281,10 @@ impl Replayer {
         let stable = view.stable_checkpoint_height;
         self.engine.notify_state_confirmed(&view);
         let floor = stable.saturating_sub(2 * era);
-        if self.pivot_hashes.first_key_value().is_some_and(|(h, _)| *h < floor)
+        if self
+            .pivot_hashes
+            .first_key_value()
+            .is_some_and(|(h, _)| *h < floor)
         {
             self.pivot_hashes = self.pivot_hashes.split_off(&floor);
         }
@@ -279,8 +297,15 @@ impl Replayer {
     ) -> Result<BlockReceipts> {
         let secondary_reward =
             self.before_block_execution(state, block_number, block)?;
-        let mut env =
-            self.make_env(block, pivot, block_number, last_hash, last_pos_view, last_finalized_epoch, state);
+        let mut env = self.make_env(
+            block,
+            pivot,
+            block_number,
+            last_hash,
+            last_pos_view,
+            last_finalized_epoch,
+            state,
+        );
         let mut accumulated_gas_used = U256::zero();
         let mut block_receipts = Vec::with_capacity(block.transactions.len());
         let mut errors = Vec::with_capacity(block.transactions.len());
@@ -325,11 +350,12 @@ impl Replayer {
     ) -> Env {
         // Base fee is an epoch-level value: consensus takes it once from the
         // PIVOT block (`EpochProcessContext` in `epoch_execution.rs`:
-        // `pivot_block.block_header.base_price()`) and applies it to every block
-        // in the epoch. Using the containing block's own base_price diverges when
-        // a tx rides a non-pivot block whose base_price differs from the pivot's
-        // — e.g. an eSpace tx carried by a non-pivot height%5==0 block executed
-        // in an epoch whose pivot is not an eSpace (height%5==0) block.
+        // `pivot_block.block_header.base_price()`) and applies it to every
+        // block in the epoch. Using the containing block's own
+        // base_price diverges when a tx rides a non-pivot block whose
+        // base_price differs from the pivot's — e.g. an eSpace tx
+        // carried by a non-pivot height%5==0 block executed in an epoch
+        // whose pivot is not an eSpace (height%5==0) block.
         let base_gas_price =
             SpaceMap::new(pivot.base_price_core, pivot.base_price_espace);
         let burnt_gas_price =

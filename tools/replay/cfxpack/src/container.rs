@@ -27,7 +27,9 @@ pub fn collect_files(dir: &Path) -> Result<Vec<PathBuf>> {
         if !is_cfxpack(&path) {
             continue;
         }
-        let Some(start) = start_epoch(&path) else { continue };
+        let Some(start) = start_epoch(&path) else {
+            continue;
+        };
         let prefer_new = by_start
             .get(&start)
             .map_or(true, |old| file_priority(&path) > file_priority(old));
@@ -36,7 +38,11 @@ pub fn collect_files(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     let files: Vec<PathBuf> = by_start.into_values().collect();
-    anyhow::ensure!(!files.is_empty(), "no .cfxpack files in {}", dir.display());
+    anyhow::ensure!(
+        !files.is_empty(),
+        "no .cfxpack files in {}",
+        dir.display()
+    );
     Ok(files)
 }
 
@@ -51,9 +57,7 @@ fn file_priority(path: &Path) -> u8 {
 /// Enforce that groups arrive as one contiguous, gap-free epoch sequence, and
 /// that the first pending group lines up with the resume height (if resuming).
 pub fn validate_contiguity(
-    start_epoch: u64,
-    next_expected: &mut Option<u64>,
-    resume_height: u64,
+    start_epoch: u64, next_expected: &mut Option<u64>, resume_height: u64,
 ) -> Result<()> {
     match *next_expected {
         Some(expected) => anyhow::ensure!(
@@ -83,9 +87,12 @@ pub fn parse_directory(data: &[u8]) -> Result<Vec<(u64, u64, usize, usize)>> {
     for _ in 0..group_count {
         anyhow::ensure!(pos + entry_len <= data.len(), "truncated directory");
         let start_epoch = u64::from_le_bytes(data[pos..pos + 8].try_into()?);
-        let epoch_count = u64::from_le_bytes(data[pos + 8..pos + 16].try_into()?);
-        let offset = u64::from_le_bytes(data[pos + 16..pos + 24].try_into()?) as usize;
-        let length = u64::from_le_bytes(data[pos + 24..pos + 32].try_into()?) as usize;
+        let epoch_count =
+            u64::from_le_bytes(data[pos + 8..pos + 16].try_into()?);
+        let offset =
+            u64::from_le_bytes(data[pos + 16..pos + 24].try_into()?) as usize;
+        let length =
+            u64::from_le_bytes(data[pos + 24..pos + 32].try_into()?) as usize;
         anyhow::ensure!(offset + length <= data.len(), "payload out of bounds");
         entries.push((start_epoch, epoch_count, offset, length));
         pos += entry_len;
@@ -94,22 +101,20 @@ pub fn parse_directory(data: &[u8]) -> Result<Vec<(u64, u64, usize, usize)>> {
 }
 
 /// Whether `path` names a `.cfxpack[b]` or `.cfxpack[b].zst` file.
-pub fn is_cfxpack(path: &Path) -> bool {
-    cfxpack_stem(path).is_some()
-}
+pub fn is_cfxpack(path: &Path) -> bool { cfxpack_stem(path).is_some() }
 
 /// Whether `path` is a zstd-compressed container.
 pub fn is_compressed(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".cfxpack.zst") || n.ends_with(".cfxpackb.zst"))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.ends_with(".cfxpack.zst") || n.ends_with(".cfxpackb.zst")
+    })
 }
 
 /// Whether `path` is a blame-labelled container (`.cfxpackb[.zst]`).
 pub fn is_labelled(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".cfxpackb") || n.ends_with(".cfxpackb.zst"))
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.ends_with(".cfxpackb") || n.ends_with(".cfxpackb.zst")
+    })
 }
 
 /// Strip the cfxpack extension and return the base stem.
@@ -121,7 +126,8 @@ fn cfxpack_stem(path: &Path) -> Option<&str> {
         .or_else(|| name.strip_suffix(".cfxpack"))
 }
 
-/// The start epoch encoded in a `<prefix>_<start>_<end>.cfxpack[.zst]` file name.
+/// The start epoch encoded in a `<prefix>_<start>_<end>.cfxpack[.zst]` file
+/// name.
 pub fn start_epoch(path: &Path) -> Option<u64> {
     let stem = cfxpack_stem(path)?;
     let mut parts = stem.rsplit('_');

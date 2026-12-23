@@ -50,9 +50,7 @@ impl StreakTracker {
         }
     }
 
-    pub(crate) fn longest_run(&self) -> usize {
-        self.longest
-    }
+    pub(crate) fn longest_run(&self) -> usize { self.longest }
 }
 
 pub(crate) fn epoch_matched(epoch: &EpochReport) -> bool {
@@ -64,7 +62,9 @@ pub(crate) fn epoch_matched(epoch: &EpochReport) -> bool {
 /// Succeed unless some run of consecutive mismatches exceeds the anomaly
 /// threshold, in which case the replay genuinely diverged. With default
 /// `anomaly_streak=0`, any unexplained mismatch is a failure.
-pub(crate) fn finish_verdict(streak: &StreakTracker, anomaly_streak: usize) -> anyhow::Result<()> {
+pub(crate) fn finish_verdict(
+    streak: &StreakTracker, anomaly_streak: usize,
+) -> anyhow::Result<()> {
     if streak.total_mismatches == 0 {
         println!(
             "verification ok: all epochs match (blamed_skipped={} fold_verified={})",
@@ -134,7 +134,8 @@ pub(crate) fn print_single_report(report: &RunReport) {
 }
 
 pub(crate) fn report_mismatches(
-    epochs: &[EpochReport], verbose_epochs: bool, max_mismatches: usize, printed: &mut usize,
+    epochs: &[EpochReport], verbose_epochs: bool, max_mismatches: usize,
+    printed: &mut usize,
 ) {
     for epoch in epochs {
         let matched = epoch.receipts_root_prefix_match
@@ -189,7 +190,10 @@ pub(crate) struct ProgressLogger {
 impl ProgressLogger {
     pub(crate) fn new() -> Self {
         let now = Instant::now();
-        Self { started: now, last_log: now }
+        Self {
+            started: now,
+            last_log: now,
+        }
     }
 
     pub(crate) fn maybe_log(

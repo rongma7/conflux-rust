@@ -3,8 +3,8 @@
 //! a compressed transaction segment.
 
 use super::{
-    Block, Packet, FLAG_HAS_TRANSACTIONS, FLAG_PIVOT, FLAG_TX_COMPRESSED, HEADER_FIXED_LEN,
-    HEADER_LEN, HEADER_OFFSET_COUNT, PACKET_EPOCHS,
+    Block, Packet, FLAG_HAS_TRANSACTIONS, FLAG_PIVOT, FLAG_TX_COMPRESSED,
+    HEADER_FIXED_LEN, HEADER_LEN, HEADER_OFFSET_COUNT, PACKET_EPOCHS,
 };
 use crate::codec::{
     align_to, put_qc5e, put_qc8, put_u32_le, put_uleb128, qc5e_base_price_enum,
@@ -37,7 +37,8 @@ pub fn encode_packet(input: &Packet) -> Result<Vec<u8>> {
         &difficulty_index,
     )?;
     let prefix_size = choose_prefix_size(&block_records);
-    let (block_body, extension_bitmap) = pack_block_body(&block_records, prefix_size);
+    let (block_body, extension_bitmap) =
+        pack_block_body(&block_records, prefix_size);
     assemble_packet(
         input,
         prefix_size,
@@ -51,8 +52,7 @@ pub fn encode_packet(input: &Packet) -> Result<Vec<u8>> {
 /// Encode every block into its fixed-size prefix record and append its
 /// (optionally snappy-compressed) transaction payload to the shared tx segment.
 fn encode_blocks(
-    input: &Packet,
-    address_index: &HashMap<Address, usize>,
+    input: &Packet, address_index: &HashMap<Address, usize>,
     gas_price_index: &HashMap<U256, usize>,
     sender_nonce_index: &HashMap<usize, u64>,
     difficulty_index: &HashMap<U256, usize>,
@@ -72,7 +72,8 @@ fn encode_blocks(
     let mut block_records = Vec::with_capacity(input.blocks.len());
     let mut tx_segment = Vec::new();
     for (block, tx_payload) in input.blocks.iter().zip(tx_payloads.iter()) {
-        let mut flags = block.flags & !(FLAG_HAS_TRANSACTIONS | FLAG_TX_COMPRESSED);
+        let mut flags =
+            block.flags & !(FLAG_HAS_TRANSACTIONS | FLAG_TX_COMPRESSED);
         let tx_segment_offset = if tx_payload.is_empty() {
             0
         } else {
@@ -106,7 +107,9 @@ fn encode_blocks(
 /// Lay the block records into the fixed-size prefix area, spilling the bytes
 /// past `prefix_size` into an overflow tail and recording which records
 /// overflowed in the returned extension bitmap.
-fn pack_block_body(block_records: &[Vec<u8>], prefix_size: usize) -> (Vec<u8>, Vec<u8>) {
+fn pack_block_body(
+    block_records: &[Vec<u8>], prefix_size: usize,
+) -> (Vec<u8>, Vec<u8>) {
     let block_count = block_records.len();
     let mut extension_bitmap = vec![0u8; (block_count + 7) / 8];
     let mut block_body = Vec::with_capacity(block_count * prefix_size);
@@ -131,12 +134,8 @@ fn pack_block_body(block_records: &[Vec<u8>], prefix_size: usize) -> (Vec<u8>, V
 /// Write the fixed header, the interned tables, the block body, and the tx
 /// segment into the final buffer, then backfill the section offset table.
 fn assemble_packet(
-    input: &Packet,
-    prefix_size: usize,
-    block_count: usize,
-    extension_bitmap: &[u8],
-    block_body: &[u8],
-    tx_segment: &[u8],
+    input: &Packet, prefix_size: usize, block_count: usize,
+    extension_bitmap: &[u8], block_body: &[u8], tx_segment: &[u8],
 ) -> Result<Vec<u8>> {
     let mut out = vec![0u8; HEADER_LEN];
     out[0..32].copy_from_slice(input.prev_last_hash.as_bytes());
@@ -186,7 +185,8 @@ fn assemble_packet(
         "internal offset count mismatch"
     );
     for (i, offset) in offsets.into_iter().enumerate() {
-        let offset = u32::try_from(offset).context("packet offset exceeds u32")?;
+        let offset =
+            u32::try_from(offset).context("packet offset exceeds u32")?;
         out[HEADER_FIXED_LEN + i * 4..HEADER_FIXED_LEN + i * 4 + 4]
             .copy_from_slice(&offset.to_le_bytes());
     }
@@ -229,10 +229,7 @@ fn validate_input(input: &Packet) -> Result<()> {
 }
 
 fn encode_block_record(
-    block: &Block,
-    flags: u8,
-    tx_segment_offset: u64,
-    input: &Packet,
+    block: &Block, flags: u8, tx_segment_offset: u64, input: &Packet,
     address_index: &HashMap<Address, usize>,
     difficulty_index: &HashMap<U256, usize>,
 ) -> Result<Vec<u8>> {
@@ -246,7 +243,8 @@ fn encode_block_record(
         &mut out,
         *address_index
             .get(&block.author)
-            .ok_or_else(|| anyhow!("missing author in address table"))? as u64,
+            .ok_or_else(|| anyhow!("missing author in address table"))?
+            as u64,
     );
     put_uleb128(
         &mut out,
@@ -259,7 +257,8 @@ fn encode_block_record(
         &mut out,
         *difficulty_index
             .get(&block.difficulty)
-            .ok_or_else(|| anyhow!("missing difficulty in lookup table"))? as u64,
+            .ok_or_else(|| anyhow!("missing difficulty in lookup table"))?
+            as u64,
     );
     put_qc5e(
         &mut out,
@@ -294,8 +293,7 @@ fn encode_block_record(
 }
 
 fn encode_tx_payload(
-    block: &Block,
-    address_index: &HashMap<Address, usize>,
+    block: &Block, address_index: &HashMap<Address, usize>,
     gas_price_index: &HashMap<U256, usize>,
     sender_nonce_index: &HashMap<usize, u64>,
     seen_txs: &mut HashMap<H256, (usize, usize)>,
@@ -307,18 +305,22 @@ fn encode_tx_payload(
         return Ok(Vec::new());
     }
     let mut stream = RlpStream::new_list(
-        block.transactions.len() + block.pos_rewards.len() + block.unlock_events.len(),
+        block.transactions.len()
+            + block.pos_rewards.len()
+            + block.unlock_events.len(),
     );
-    let encoded_refs = (block.transaction_refs.len() == block.transactions.len())
-        .then_some(block.transaction_refs.as_slice());
+    let encoded_refs = (block.transaction_refs.len()
+        == block.transactions.len())
+    .then_some(block.transaction_refs.as_slice());
     for (tx_index, tx) in block.transactions.iter().enumerate() {
-        let duplicate_ref = encoded_refs.and_then(|refs| refs[tx_index]).or_else(|| {
-            if encoded_refs.is_none() {
-                seen_txs.get(&tx.hash()).copied()
-            } else {
-                None
-            }
-        });
+        let duplicate_ref =
+            encoded_refs.and_then(|refs| refs[tx_index]).or_else(|| {
+                if encoded_refs.is_none() {
+                    seen_txs.get(&tx.hash()).copied()
+                } else {
+                    None
+                }
+            });
         if let Some((block_index, first_tx_index)) = duplicate_ref {
             stream.begin_list(3);
             stream.append(&1u8);
@@ -371,9 +373,7 @@ fn append_unlock_event(stream: &mut RlpStream, entry: &super::UnlockEntry) {
 }
 
 fn append_tx(
-    stream: &mut RlpStream,
-    block_epoch: u64,
-    tx: &SignedTransaction,
+    stream: &mut RlpStream, block_epoch: u64, tx: &SignedTransaction,
     address_index: &HashMap<Address, usize>,
     gas_price_index: &HashMap<U256, usize>,
     sender_nonce_index: &HashMap<usize, u64>,
@@ -404,7 +404,8 @@ fn append_tx(
             stream.append(native.storage_limit());
             // Signed offset (zigzag): epoch_height may be below block_epoch, so
             // the sign must survive. abs_diff loses it and breaks recovery.
-            let epoch_delta = (epoch_height as i64).wrapping_sub(block_epoch as i64);
+            let epoch_delta =
+                (epoch_height as i64).wrapping_sub(block_epoch as i64);
             stream.append(&zigzag_encode(epoch_delta));
             let data: &[u8] = tx.data().as_ref();
             stream.append(&data);
@@ -415,7 +416,8 @@ fn append_tx(
         Transaction::Ethereum(_) => {
             let has_access_list = tx.access_list().is_some();
             let has_auth = tx.authorization_list().is_some();
-            stream.begin_list(10 + has_access_list as usize + has_auth as usize);
+            stream
+                .begin_list(10 + has_access_list as usize + has_auth as usize);
             stream.append(&2u8);
             stream.append(&(tx.type_id() as u64));
             stream.append(&(sender_index as u64));
@@ -439,8 +441,7 @@ fn append_tx(
 }
 
 fn append_action(
-    stream: &mut RlpStream,
-    action: Action,
+    stream: &mut RlpStream, action: Action,
     address_index: &HashMap<Address, usize>,
 ) -> Result<()> {
     match action {
@@ -449,9 +450,9 @@ fn append_action(
             stream.append(&0u8);
         }
         Action::Call(address) => {
-            let index = *address_index
-                .get(&address)
-                .ok_or_else(|| anyhow!("missing action address in address table"))?;
+            let index = *address_index.get(&address).ok_or_else(|| {
+                anyhow!("missing action address in address table")
+            })?;
             stream.begin_list(2);
             stream.append(&1u8);
             stream.append(&(index as u64));
@@ -460,7 +461,9 @@ fn append_action(
     Ok(())
 }
 
-fn append_price(stream: &mut RlpStream, value: U256, gas_price_index: &HashMap<U256, usize>) {
+fn append_price(
+    stream: &mut RlpStream, value: U256, gas_price_index: &HashMap<U256, usize>,
+) {
     if let Some(index) = gas_price_index.get(&value) {
         stream.begin_list(2);
         stream.append(&0u8);
