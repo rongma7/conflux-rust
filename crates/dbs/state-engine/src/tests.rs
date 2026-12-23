@@ -1071,3 +1071,112 @@ fn replayed_tries_answer_as_kept_ones() {
     }
     assert!(replayed > 5, "only {} epochs were replayed", replayed);
 }
+
+/// An engine started at a boundary from the layers of another one computes
+/// the same roots and reads the same state on the epochs after it.
+#[test]
+fn import_at_a_boundary_continues_the_chain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rng = ChaChaRng::from_seed([11; 32]);
+    let pool = key_pool(&mut rng, 12);
+    let a = open_new(&tmp.path().join("a"));
+    let n = N as usize;
+    let mut chain: Vec<(EpochId, Changeset, StateRoot)> = vec![];
+    for h in 0..=7 * n {
+        let id = H256::from_low_u64_be(h as u64 + 1);
+        let changeset = random_changeset(&mut rng, &pool);
+        let parent = match h {
+            0 => StorageVersion::Empty,
+            _ => StorageVersion::Epoch(chain[h - 1].0),
+        };
+        let meta = CommitMeta {
+            epoch_id: id,
+            height: h as u64,
+        };
+        let root = a.clone().commit(parent, changeset.clone(), meta).unwrap();
+        chain.push((id, changeset, root));
+    }
+    a.wait_for_snapshots();
+
+    // The boundary 4N: the state of 3N whole, and what (3N, 4N] changed.
+    let b = 4 * n;
+    let state: Vec<(Vec<u8>, Box<[u8]>)> = {
+        let view = a
+            .clone()
+            .open_state(StorageVersion::Epoch(chain[b - n].0), OpenOptions::new())
+            .unwrap()
+            .unwrap();
+        let mut kvs: Vec<_> = view
+            .iter_prefix(StorageKey::EmptyKey.with_space(Space::Native))
+            .unwrap()
+            .collect();
+        kvs.sort();
+        kvs
+    };
+    assert!(!state.is_empty());
+    let mut delta = Changeset::new();
+    for (_, changeset, _) in &chain[b - n + 1..=b] {
+        for (k, v) in changeset {
+            delta.insert(k.clone(), v.clone());
+        }
+    }
+
+    // The engine has committed the genesis, as a node or the replay has.
+    let c = open_new(&tmp.path().join("c"));
+    let meta = CommitMeta {
+        epoch_id: chain[0].0,
+        height: 0,
+    };
+    c.clone()
+        .commit(StorageVersion::Empty, chain[0].1.clone(), meta)
+        .unwrap();
+    let snapshot_root = c
+        .import_boundary(
+            crate::BoundaryEpoch {
+                epoch: chain[b].0,
+                height: b as u64,
+                state_root: chain[b].2.clone(),
+                snapshot_id: chain[b - 2 * n].0,
+                intermediate_id: chain[b - n].0,
+            },
+            &mut state.into_iter().map(Ok),
+            delta,
+        )
+        .unwrap();
+    assert_eq!(Some(snapshot_root), a.snapshots.root(&chain[b - n].0));
+
+    for h in b + 1..=7 * n {
+        let (id, changeset, root) = &chain[h];
+        let meta = CommitMeta {
+            epoch_id: *id,
+            height: h as u64,
+        };
+        let got = c
+            .clone()
+            .commit(StorageVersion::Epoch(chain[h - 1].0), changeset.clone(), meta)
+            .unwrap_or_else(|e| panic!("height {}: {:?}", h, e));
+        assert_eq!(&got, root, "height {}", h);
+    }
+    let everything = |e: &Arc<StateEngine>| {
+        let view = e
+            .clone()
+            .open_state(StorageVersion::Epoch(chain[7 * n].0), OpenOptions::new())
+            .unwrap()
+            .unwrap();
+        let mut kvs: Vec<_> = view
+            .iter_prefix(StorageKey::EmptyKey.with_space(Space::Native))
+            .unwrap()
+            .collect();
+        kvs.sort();
+        kvs
+    };
+    assert_eq!(everything(&a), everything(&c));
+
+    // The import is in the log: a restart opens the boundary's children.
+    let c = restart(c, &tmp.path().join("c"));
+    assert!(c
+        .clone()
+        .open_state(StorageVersion::Epoch(chain[7 * n].0), OpenOptions::new())
+        .unwrap()
+        .is_some());
+}

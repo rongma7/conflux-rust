@@ -26,6 +26,7 @@
 //! same bit for bit.
 
 mod engine;
+mod import;
 mod leaves;
 mod meta;
 mod node;
@@ -37,6 +38,7 @@ mod view;
 mod tests;
 
 pub use engine::{EngineConfig, StateEngine, SyncSnapshots};
+pub use import::BoundaryEpoch;
 pub use leaves::{pack_nibbles, upper_bound, FlatLeaves};
 pub use storage2_flat::{FlatMemory, RocksDbMemory};
 pub use view::EpochView;
