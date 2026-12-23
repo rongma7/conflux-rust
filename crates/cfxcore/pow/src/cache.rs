@@ -9,21 +9,48 @@ use super::{
     },
 };
 
-use std::{collections::HashMap, slice, sync::Arc};
+use std::{collections::VecDeque, slice, sync::Arc};
 
 pub type Cache = Vec<Node>;
+
+/// How many stages keep their cache in memory. A cache takes 16 MB and more,
+/// and a node syncing from genesis goes through every stage once. The headers
+/// it verifies at one time are within two neighbouring stages; the others are
+/// room for headers far away from them.
+const MAX_CACHED_STAGES: usize = 4;
+
+/// The caches of the last used stages, the most recently used at the back.
+#[derive(Default)]
+struct RecentCaches(VecDeque<(u64, Arc<Cache>)>);
+
+impl RecentCaches {
+    fn get(&mut self, stage: u64) -> Option<Arc<Cache>> {
+        let pos = self.0.iter().position(|(s, _)| *s == stage)?;
+        let entry = self.0.remove(pos)?;
+        let cache = entry.1.clone();
+        self.0.push_back(entry);
+        Some(cache)
+    }
+
+    fn insert(&mut self, stage: u64, cache: Arc<Cache>) {
+        while self.0.len() >= MAX_CACHED_STAGES {
+            self.0.pop_front();
+        }
+        self.0.push_back((stage, cache));
+    }
+}
 
 #[derive(Clone)]
 pub struct CacheBuilder {
     seedhash: Arc<Mutex<SeedHashCompute>>,
-    caches: Arc<Mutex<HashMap<u64, Arc<Cache>>>>,
+    caches: Arc<Mutex<RecentCaches>>,
 }
 
 impl CacheBuilder {
     pub fn new() -> Self {
         CacheBuilder {
             seedhash: Arc::new(Mutex::new(SeedHashCompute::default())),
-            caches: Arc::new(Mutex::new(HashMap::new())),
+            caches: Arc::new(Mutex::new(RecentCaches::default())),
         }
     }
 
@@ -44,8 +71,8 @@ impl CacheBuilder {
         let stage = block_height / POW_STAGE_LENGTH;
 
         let mut caches = self.caches.lock();
-        if let Some(cache) = caches.get(&stage) {
-            return cache.clone();
+        if let Some(cache) = caches.get(stage) {
+            return cache;
         }
 
         let ident = self.block_height_to_ident(block_height);
@@ -130,6 +157,28 @@ unsafe fn initialize_memory(memory: *mut Node, num_nodes: usize, ident: &H256) {
                 &data.bytes,
                 &mut nodes.get_unchecked_mut(i).bytes,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_used_stages_are_kept() {
+        let mut caches = RecentCaches::default();
+        let max = MAX_CACHED_STAGES as u64;
+        for stage in 0..max {
+            caches.insert(stage, Arc::new(Vec::new()));
+        }
+        // Stage 0 is used again, so stage 1 is the one to go.
+        assert!(caches.get(0).is_some());
+        caches.insert(max, Arc::new(Vec::new()));
+        assert_eq!(caches.0.len(), MAX_CACHED_STAGES);
+        assert!(caches.get(1).is_none());
+        for stage in (0..=max).filter(|s| *s != 1) {
+            assert!(caches.get(stage).is_some(), "stage {}", stage);
         }
     }
 }
