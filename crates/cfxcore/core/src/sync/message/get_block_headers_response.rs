@@ -12,6 +12,7 @@ use crate::{
         synchronization_state::PeerFilter,
         Error,
     },
+    verification::VerificationConfig,
 };
 use cfx_parameters::{
     block::ACCEPTABLE_TIME_DRIFT, sync::LOCAL_BLOCK_INFO_QUERY_THRESHOLD,
@@ -180,6 +181,17 @@ impl GetBlockHeadersResponse {
                 assert!(true);
             }
 
+            // The PoW hash takes milliseconds. Compute it before taking the
+            // locks below, so that the network workers do it in parallel;
+            // `insert_block_header` finds it filled and only checks it.
+            let mut header_to_insert = header.clone();
+            if !ctx.manager.graph.is_consortium() {
+                VerificationConfig::get_or_fill_header_pow_hash(
+                    &ctx.manager.graph.pow,
+                    &mut header_to_insert,
+                );
+            }
+
             // insert into sync graph
             let (insert_result, to_relay) = {
                 let _pm_lock = ctx.manager.phase_manager_lock.lock();
@@ -198,7 +210,7 @@ impl GetBlockHeadersResponse {
                     return Ok(());
                 }
                 ctx.manager.graph.insert_block_header(
-                    &mut header.clone(),
+                    &mut header_to_insert,
                     true,  /* need_to_verify */
                     false, /* bench_mode */
                     ctx.manager.insert_header_to_consensus(),
