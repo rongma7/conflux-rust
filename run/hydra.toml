@@ -571,3 +571,41 @@ hydra_transition_number = 92060600
 hydra_transition_height = 36935000
 cip43_init_end_number = 92751800
 pos_reference_enable_height = 37400000
+
+# The later hardforks. This tree has no activation points of its own (unset
+# means never), so they have to be given here; the values are the defaults of
+# the mainnet releases (v3.1.1).
+#
+# V2.1
+dao_vote_transition_number = 133800000
+dao_vote_transition_height = 56800000
+pos_cip99_transition_view = 330000
+pos_cip99_in_queue_locked_views = 1440
+pos_cip99_out_queue_locked_views = 18720
+pos_fix_cip99_transition_view = 360900
+pos_fix_cip99_in_queue_locked_views = 18720
+pos_fix_cip99_out_queue_locked_views = 1440
+pos_refuse_equal_disputes = true
+# V2.2
+sigma_fix_transition_number = 137740000
+# V2.3
+cip107_transition_number = 188900000
+cip112_transition_height = 79050000
+cip113_transition_height = 79050000
+cip118_transition_number = 188900000
+cip119_transition_number = 188900000
+# V2.4
+base_fee_burn_transition_number = 247480000
+base_fee_burn_transition_height = 101900000
+pos_cip136_transition_view = 1684080
+pos_cip136_in_queue_locked_views = 37440
+pos_cip136_out_queue_locked_views = 2880
+pos_cip136_round_per_term = 120
+# V2.5
+c2_fix_transition_height = 118580000
+# V3.0
+eoa_code_transition_height = 129680000
+pos_cip156_transition_view = 2754720
+# V3.1
+osaka_opcode_transition_height = 155140000
+pos_cip173_transition_view = 3749400
