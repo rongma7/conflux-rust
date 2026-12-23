@@ -32,3 +32,13 @@ the state `--confirm-lag` epochs below, so it merges snapshots and reclaims old
 states the way a node does. An epoch's roots are checked against the 4-byte
 prefixes of the deferred roots of the pivot block five epochs later.
 
+## Self test
+
+    selftest/run_selftest.sh <out dir> <cfx-replay-data-extractor binary> [epochs]
+
+builds a local chain with `make_chain.py` (transfers, mapping writes and
+deletions, cross-space transfers, two-block epochs; snapshot period 20, era
+200), extracts it, replays it with two confirmation lags, and checks that a
+replay under altered consensus rules fails. On the local chain the node runs
+the same state engine, so this checks the replay tool, not the engine: the
+engine is checked against mainnet data, which the old engine produced.
