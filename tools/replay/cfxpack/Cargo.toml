@@ -1,0 +1,16 @@
+[package]
+name = "cfxpack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+rayon = "1.10"
+rlp = "0.6"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+snap = "1.1"
+
+cfx-types = { path = "../../../crates/cfx_types" }
+primitives = { path = "../../../crates/primitives" }
