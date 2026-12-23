@@ -1803,11 +1803,13 @@ name = "cfx-replay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "cfx-config",
  "cfx-execute-helper",
  "cfx-executor",
  "cfx-parameters",
  "cfx-state-engine",
+ "cfx-state-trie",
  "cfx-statedb",
  "cfx-storage",
  "cfx-types",
@@ -1815,6 +1817,7 @@ dependencies = [
  "cfxcore",
  "cfxpack",
  "clap",
+ "keccak-hash",
  "pprof",
  "primitives",
  "rlp 0.6.1",

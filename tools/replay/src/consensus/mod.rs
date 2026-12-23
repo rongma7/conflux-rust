@@ -81,6 +81,7 @@ pub struct Replayer {
     engine: Arc<StateEngine>,
     machine: Arc<Machine>,
     era_epoch_count: u64,
+    snapshot_epoch_count: u32,
     confirm_lag: u64,
     /// Pivot hashes of the recent epochs, for the state engine's
     /// confirmation callback. Pruned to a few eras below the tip.

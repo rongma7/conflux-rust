@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
+bincode = "1.3"
 clap = { version = "4", features = ["derive"] }
 pprof = { version = "0.14", features = ["flamegraph"], optional = true }
 rlp = "0.6"
@@ -20,11 +21,13 @@ cfx-execute-helper = { path = "../../crates/execution/execute-helper" }
 cfx-executor = { path = "../../crates/execution/executor" }
 cfx-parameters = { path = "../../crates/parameters" }
 cfx-state-engine = { path = "../../crates/dbs/state-engine" }
+cfx-state-trie = { path = "../../crates/dbs/state-trie" }
 cfx-statedb = { path = "../../crates/dbs/statedb" }
 cfx-storage = { path = "../../crates/dbs/storage" }
 cfx-types = { path = "../../crates/cfx_types" }
 cfx-vm-types = { path = "../../crates/execution/vm-types" }
 cfxcore = { path = "../../crates/cfxcore/core" }
+keccak-hash = "0.12"
 primitives = { path = "../../crates/primitives" }
 secret-store = { path = "../../crates/secret_store" }
 

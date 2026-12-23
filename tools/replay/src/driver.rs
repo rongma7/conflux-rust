@@ -22,25 +22,34 @@ pub struct DriverConfig {
     pub config_path: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub confirm_lag: u64,
+    /// A cfx-minimal-execution checkpoint to start from instead of genesis.
+    pub checkpoint: Option<PathBuf>,
     pub verbose_epochs: bool,
     pub max_mismatches: usize,
     pub anomaly_streak: usize,
 }
 
-/// Build the replayer from genesis.
-pub fn build(cfg: &DriverConfig) -> Result<Replayer> {
-    Replayer::new(Config {
+/// Build the replayer, from genesis or from the checkpoint, and answer the
+/// height it starts after.
+pub fn build(cfg: &DriverConfig) -> Result<(Replayer, u64)> {
+    let config = Config {
         config_path: cfg.config_path.clone(),
         state_dir: cfg.state_dir.clone(),
         confirm_lag: cfg.confirm_lag,
-    })
+    };
+    match &cfg.checkpoint {
+        Some(path) => Replayer::from_checkpoint(config, path),
+        None => Ok((Replayer::new(config)?, 0)),
+    }
 }
 
 /// Replay `cfg.input` (file or container directory) through `replayer` and
 /// produce the verdict.
-pub fn run(replayer: &mut Replayer, cfg: &DriverConfig) -> Result<()> {
+pub fn run(
+    replayer: &mut Replayer, cfg: &DriverConfig, resume_height: u64,
+) -> Result<()> {
     if cfg.input.is_dir() {
-        run_packed_dir(replayer, cfg)
+        run_packed_dir(replayer, cfg, resume_height)
     } else {
         run_single(replayer, cfg)
     }
@@ -112,8 +121,9 @@ fn process_group(
     Ok(false)
 }
 
-fn run_packed_dir(replayer: &mut Replayer, cfg: &DriverConfig) -> Result<()> {
-    let resume_height = 0;
+fn run_packed_dir(
+    replayer: &mut Replayer, cfg: &DriverConfig, resume_height: u64,
+) -> Result<()> {
     let files = container::collect_files(&cfg.input)?;
     let mut tracker = RunTracker {
         totals: Totals::default(),

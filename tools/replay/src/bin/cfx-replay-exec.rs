@@ -34,6 +34,11 @@ struct Cli {
     /// trails the last executed epoch.
     #[arg(long, default_value_t = 100)]
     confirm_lag: u64,
+    /// Start from this cfx-minimal-execution checkpoint, written at a
+    /// snapshot boundary, instead of from genesis. Containers up to its
+    /// height are skipped.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
 }
 
 impl Cli {
@@ -46,6 +51,7 @@ impl Cli {
             anomaly_streak: self.anomaly_streak,
             state_dir: self.state_dir,
             confirm_lag: self.confirm_lag,
+            checkpoint: self.checkpoint,
         }
     }
 }
@@ -54,7 +60,7 @@ fn main() -> Result<()> {
     let cfg = Cli::parse().into_driver_config();
     // Build (genesis included) before arming the profiler, so the one-off
     // setup cost is excluded from the steady-state sample.
-    let mut replayer = driver::build(&cfg)?;
+    let (mut replayer, resume_height) = driver::build(&cfg)?;
 
     // pprof-rs samples via SIGPROF/setitimer (no perf_event), so it works even
     // where perf_event_paranoid is locked down. Writes flamegraph.svg on exit.
@@ -65,7 +71,7 @@ fn main() -> Result<()> {
         .build()
         .ok();
 
-    let result = driver::run(&mut replayer, &cfg);
+    let result = driver::run(&mut replayer, &cfg, resume_height);
 
     #[cfg(feature = "profile")]
     if let Some(guard) = profiler {

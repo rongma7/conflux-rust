@@ -21,7 +21,7 @@ cfx-minimal-execution from a full node's `blockchain_data`.
 
     cargo build --release        # in tools/replay; CXXFLAGS="-include cstdint" on new compilers
     target/release/cfx-replay-exec --input <dir of .cfxpack> --config <node toml> \
-        [--state-dir <empty dir>] [--confirm-lag 100]
+        [--state-dir <empty dir>] [--confirm-lag 100] [--checkpoint <ckpt_H.bin>]
 
 The configuration is the node's own toml: it fixes the chain parameters and
 the genesis (in test and dev mode `genesis_secrets` as the node reads it, and
@@ -31,6 +31,17 @@ the one before, and tells the engine each epoch that the chain has confirmed
 the state `--confirm-lag` epochs below, so it merges snapshots and reclaims old
 states the way a node does. An epoch's roots are checked against the 4-byte
 prefixes of the deferred roots of the pivot block five epochs later.
+
+With `--checkpoint` the run starts instead at the boundary epoch H a
+cfx-minimal-execution checkpoint was written at (`src/checkpoint.rs` reads
+its format). The engine takes the checkpoint's layers through
+`StateEngine::import_boundary`: the full state of H - 2000 becomes the snapshot
+of the next period and the flat store at H - 2000, and the changes of the
+period ending at H become H's delta trie and the flat store at H. Before the
+replay goes on, the roots are checked against the checkpoint: the delta trie
+against H's delta root, the snapshot against the padding the checkpoint uses
+for the next period, and H's root against the commitment it recorded. The
+containers up to H are skipped.
 
 ## Self test
 
