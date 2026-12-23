@@ -28,7 +28,9 @@ pub fn collect_files(dir: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let Some(start) = start_epoch(&path) else { continue };
-        let prefer_new = file_priority(&path) > by_start.get(&start).map_or(0, |old| file_priority(old));
+        let prefer_new = by_start
+            .get(&start)
+            .map_or(true, |old| file_priority(&path) > file_priority(old));
         if prefer_new {
             by_start.insert(start, path);
         }
