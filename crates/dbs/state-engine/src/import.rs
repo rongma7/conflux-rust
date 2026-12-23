@@ -128,7 +128,13 @@ impl StateEngine {
         // `intermediate_id`, and the flat store at `intermediate_id`, which
         // the next snapshot merge reads its leaves from. The delta then goes
         // on top of it as the boundary epoch, as a commit does.
-        let base_height = at.height - n;
+        //
+        // The flat store numbers a commit one above its parent, and the
+        // epochs in between are not there: it takes the base right below the
+        // boundary, not at its own height, so that the boundary and
+        // everything above it have in the flat store the height they have in
+        // the chain, by which they are confirmed and reclaimed.
+        let base_height = at.height - 1;
         let mut session = self
             .flat
             .begin_import_shared(&at.intermediate_id.0, base_height)

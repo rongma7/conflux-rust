@@ -1182,6 +1182,25 @@ fn import_at_a_boundary_continues_the_chain() {
     };
     assert_eq!(everything(&a), everything(&c));
 
+    // The flat store counts the imported epochs' heights as the chain does,
+    // so the epochs above the import are confirmed to its history.
+    let pivot: Vec<EpochId> = chain.iter().map(|(id, ..)| *id).collect();
+    let confirmed = 6 * N as u64 + 3;
+    c.wait_for_snapshots();
+    c.notify_state_confirmed(&Confirmed {
+        height: confirmed,
+        pivot: &pivot,
+        checkpoint: 0,
+        era: 20000,
+    });
+    c.wait_for_flat_confirmation();
+    let below = confirmed as usize - 1;
+    assert_eq!(
+        c.flat.historical_tip().unwrap(),
+        Some((chain[below].0 .0, below as u64))
+    );
+    assert_eq!(everything(&a), everything(&c));
+
     // The import is in the log: a restart opens the boundary's children.
     let c = restart(c, &tmp.path().join("c"));
     assert!(c
