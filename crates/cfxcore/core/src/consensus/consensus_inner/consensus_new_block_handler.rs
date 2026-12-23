@@ -30,8 +30,26 @@ use std::{
     cmp::{max, min},
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     slice::Iter,
+    str::FromStr,
     sync::Arc,
 };
+
+/// Two mainnet blocks at height 36935251, just above the Hydra hardfork, both
+/// children of the same block, which the mainnet releases keep out of the
+/// consensus graph as if they were outside of the era. A node replaying mainnet
+/// has to do the same to order the blocks there as the network did.
+const MAINNET_OUT_ERA_BLOCKS: [&str; 2] = [
+    "89482e0038106aa1d47cf6b656e03bc2af1fa3af9b9d74c679f9033835e9a75c",
+    "f2351c1d4588d60da894cdca4471f6cee9fe490c9f2de67434cfb63e822b0b00",
+];
+
+fn is_mainnet_out_era_block(hash: &H256) -> bool {
+    lazy_static! {
+        static ref BLOCKS: [H256; 2] = MAINNET_OUT_ERA_BLOCKS
+            .map(|h| H256::from_str(h).expect("a valid hash"));
+    }
+    BLOCKS.contains(hash)
+}
 
 pub struct ConsensusNewBlockHandler {
     conf: ConsensusConfig,
@@ -1783,6 +1801,7 @@ impl ConsensusNewBlockHandler {
         let parent_index = inner.hash_to_arena_indices.get(&parent_hash);
         let me = if parent_index.is_none()
             || inner.arena[*parent_index.unwrap()].era_block == NULL
+            || is_mainnet_out_era_block(hash)
         {
             // current block is outside of the current era.
             debug!(
