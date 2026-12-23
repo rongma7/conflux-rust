@@ -40,6 +40,9 @@ struct Cli {
     /// height are skipped.
     #[arg(long)]
     checkpoint: Option<PathBuf>,
+    /// Stop after the group of epochs that reaches this height.
+    #[arg(long)]
+    stop_height: Option<u64>,
 }
 
 impl Cli {
@@ -53,11 +56,19 @@ impl Cli {
             state_dir: self.state_dir,
             confirm_lag: self.confirm_lag,
             checkpoint: self.checkpoint,
+            stop_height: self.stop_height,
         }
     }
 }
 
 fn main() -> Result<()> {
+    // The state engine reports what fails in the background only through
+    // `log`, so warnings are always shown; RUST_LOG=cfx_state_engine=info
+    // adds the snapshot merges and confirmations.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn"),
+    )
+    .init();
     let cfg = Cli::parse().into_driver_config();
     // Build (genesis included) before arming the profiler, so the one-off
     // setup cost is excluded from the steady-state sample.

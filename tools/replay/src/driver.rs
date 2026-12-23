@@ -26,6 +26,8 @@ pub struct DriverConfig {
     pub confirm_lag: u64,
     /// A cfx-minimal-execution checkpoint to start from instead of genesis.
     pub checkpoint: Option<PathBuf>,
+    /// Stop after the group that reaches this height.
+    pub stop_height: Option<u64>,
     pub verbose_epochs: bool,
     pub max_mismatches: usize,
     pub anomaly_streak: usize,
@@ -171,7 +173,9 @@ fn run_packed_dir(
                 start_epoch,
                 end_epoch,
             )?;
-            if early_stop {
+            if early_stop
+                || cfg.stop_height.is_some_and(|stop| end_epoch >= stop)
+            {
                 return print_summary_and_verdict(&files, &tracker, cfg);
             }
         }
