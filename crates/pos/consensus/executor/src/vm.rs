@@ -286,6 +286,12 @@ pub fn verify_dispute(dispute: &DisputePayload, view: u64) -> Option<u64> {
                         return None;
                     }
                 };
+            if POS_STATE_CONFIG.refuse_equal_disputes()
+                && proposal1 == proposal2
+            {
+                diem_trace!("Two same proposals are claimed to be conflict");
+                return None;
+            }
             if (proposal1.block_data().epoch()
                 != proposal2.block_data().epoch())
                 || (proposal1.block_data().round()
@@ -339,6 +345,10 @@ pub fn verify_dispute(dispute: &DisputePayload, view: u64) -> Option<u64> {
                     return None;
                 }
             };
+            if POS_STATE_CONFIG.refuse_equal_disputes() && vote1 == vote2 {
+                diem_trace!("Two same votes are claimed to be conflict");
+                return None;
+            }
             if (vote1.vote_data().proposed().epoch()
                 != vote2.vote_data().proposed().epoch())
                 || (vote1.vote_data().proposed().round()

@@ -32,6 +32,35 @@ pub struct PosStateConfig {
 
     nonce_limit_transition_view: u64,
     max_nonce_per_account: u64,
+
+    mainnet: MainnetRules,
+}
+
+/// Rules only mainnet has, from the history of its releases. The default is
+/// none of them.
+#[derive(Clone, Debug)]
+pub struct MainnetRules {
+    /// Mainnet activated CIP-99 with the two queue lengths swapped; from this
+    /// view on it uses the two below.
+    pub fix_cip99_transition_view: u64,
+    pub fix_cip99_in_queue_locked_views: u64,
+    /// Stays in use after CIP-136, whose own out queue length the releases
+    /// never reach.
+    pub fix_cip99_out_queue_locked_views: u64,
+    /// Refuse a dispute whose two proposals or votes are equal, before
+    /// CIP-173 too.
+    pub refuse_equal_disputes: bool,
+}
+
+impl Default for MainnetRules {
+    fn default() -> Self {
+        Self {
+            fix_cip99_transition_view: u64::MAX,
+            fix_cip99_in_queue_locked_views: IN_QUEUE_LOCKED_VIEWS,
+            fix_cip99_out_queue_locked_views: OUT_QUEUE_LOCKED_VIEWS,
+            refuse_equal_disputes: false,
+        }
+    }
 }
 
 pub trait PosStateConfigTrait {
@@ -58,6 +87,8 @@ pub trait PosStateConfigTrait {
     /// punish differently from one that did not.
     fn cip173_active(&self, view: u64) -> bool;
     fn cip173_transition_view(&self) -> u64;
+    /// See [`MainnetRules::refuse_equal_disputes`].
+    fn refuse_equal_disputes(&self) -> bool;
     /// `None` while the rule is unscheduled.
     fn dispute_first_admissible_epoch(&self) -> Option<u64>;
 }
@@ -91,6 +122,7 @@ impl PosStateConfig {
             cip173_transition_view,
             nonce_limit_transition_view,
             max_nonce_per_account,
+            mainnet: MainnetRules::default(),
         };
         assert!(
             config.cip173_activation_starts_a_term(),
@@ -98,6 +130,11 @@ impl PosStateConfig {
             cip173_transition_view,
         );
         config
+    }
+
+    pub fn with_mainnet_rules(mut self, rules: MainnetRules) -> Self {
+        self.mainnet = rules;
+        self
     }
 
     fn term_view(&self, view: u64) -> (u64, u64) {
@@ -162,7 +199,11 @@ impl PosStateConfigTrait for OnceCell<PosStateConfig> {
 
     fn in_queue_locked_views(&self, view: u64) -> u64 {
         let conf = self.get().unwrap();
-        if view >= conf.cip99_transition_view
+        if view >= conf.mainnet.fix_cip99_transition_view
+            && view < conf.cip136_transition_view
+        {
+            conf.mainnet.fix_cip99_in_queue_locked_views
+        } else if view >= conf.cip99_transition_view
             && view < conf.cip136_transition_view
         {
             conf.cip99_in_queue_locked_views
@@ -175,7 +216,9 @@ impl PosStateConfigTrait for OnceCell<PosStateConfig> {
 
     fn out_queue_locked_views(&self, view: u64) -> u64 {
         let conf = self.get().unwrap();
-        if view >= conf.cip99_transition_view
+        if view >= conf.mainnet.fix_cip99_transition_view {
+            conf.mainnet.fix_cip99_out_queue_locked_views
+        } else if view >= conf.cip99_transition_view
             && view < conf.cip136_transition_view
         {
             conf.cip99_out_queue_locked_views
@@ -243,6 +286,10 @@ impl PosStateConfigTrait for OnceCell<PosStateConfig> {
         self.get().unwrap().cip173_transition_view
     }
 
+    fn refuse_equal_disputes(&self) -> bool {
+        self.get().unwrap().mainnet.refuse_equal_disputes
+    }
+
     fn dispute_first_admissible_epoch(&self) -> Option<u64> {
         let conf = self.get().unwrap();
         if conf.cip173_transition_view == u64::MAX {
@@ -275,6 +322,7 @@ impl Default for PosStateConfig {
             cip173_transition_view: u64::MAX,
             nonce_limit_transition_view: u64::MAX,
             max_nonce_per_account: u64::MAX,
+            mainnet: MainnetRules::default(),
         }
     }
 }
@@ -288,6 +336,59 @@ mod tests {
             cip173_transition_view: view,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mainnet_queue_lengths_follow_its_releases() {
+        let config = PosStateConfig {
+            cip99_transition_view: 330_000,
+            cip99_in_queue_locked_views: 1440,
+            cip99_out_queue_locked_views: 18720,
+            cip136_transition_view: 1_684_080,
+            cip136_in_queue_locked_views: 37440,
+            cip136_out_queue_locked_views: 2880,
+            ..Default::default()
+        };
+        let lengths = |config: &PosStateConfig| {
+            let cell = OnceCell::new();
+            cell.set(config.clone()).unwrap();
+            [329_999, 330_000, 360_899, 360_900, 1_684_079, 1_684_080].map(
+                |v| {
+                    (
+                        cell.in_queue_locked_views(v),
+                        cell.out_queue_locked_views(v),
+                    )
+                },
+            )
+        };
+        assert_eq!(
+            lengths(&config),
+            [
+                (10080, 10080),
+                (1440, 18720),
+                (1440, 18720),
+                (1440, 18720),
+                (1440, 18720),
+                (37440, 2880)
+            ]
+        );
+        let mainnet = config.with_mainnet_rules(MainnetRules {
+            fix_cip99_transition_view: 360_900,
+            fix_cip99_in_queue_locked_views: 18720,
+            fix_cip99_out_queue_locked_views: 1440,
+            refuse_equal_disputes: true,
+        });
+        assert_eq!(
+            lengths(&mainnet),
+            [
+                (10080, 10080),
+                (1440, 18720),
+                (1440, 18720),
+                (18720, 1440),
+                (18720, 1440),
+                (37440, 1440)
+            ]
+        );
     }
 
     #[test]

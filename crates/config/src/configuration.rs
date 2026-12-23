@@ -46,8 +46,9 @@ use cfxcore::{
     NodeType,
 };
 use diem_types::term_state::{
-    pos_state_config::PosStateConfig, IN_QUEUE_LOCKED_VIEWS,
-    OUT_QUEUE_LOCKED_VIEWS, ROUND_PER_TERM, TERM_ELECTED_SIZE, TERM_MAX_SIZE,
+    pos_state_config::{MainnetRules, PosStateConfig},
+    IN_QUEUE_LOCKED_VIEWS, OUT_QUEUE_LOCKED_VIEWS, ROUND_PER_TERM,
+    TERM_ELECTED_SIZE, TERM_MAX_SIZE,
 };
 use jsonrpsee::server::ServerConfigBuilder;
 use metrics::MetricsConfiguration;
@@ -387,6 +388,14 @@ build_config! {
         (pos_cip99_transition_view, (u64), u64::MAX)
         (pos_cip99_in_queue_locked_views, (u64), IN_QUEUE_LOCKED_VIEWS)
         (pos_cip99_out_queue_locked_views, (u64), OUT_QUEUE_LOCKED_VIEWS)
+        // Mainnet activated CIP-99 with the two queue lengths swapped and put
+        // them right at this later view.
+        (pos_fix_cip99_transition_view, (u64), u64::MAX)
+        (pos_fix_cip99_in_queue_locked_views, (u64), IN_QUEUE_LOCKED_VIEWS)
+        (pos_fix_cip99_out_queue_locked_views, (u64), OUT_QUEUE_LOCKED_VIEWS)
+        // Mainnet refuses a dispute made of two equal proposals or votes at
+        // every view, not only from CIP-173 on.
+        (pos_refuse_equal_disputes, (bool), false)
         (nonce_limit_transition_view, (u64), u64::MAX)
         (pos_cip136_transition_view, (u64), u64::MAX)
         (pos_cip136_in_queue_locked_views, (u64), IN_QUEUE_LOCKED_VIEWS)
@@ -1354,6 +1363,18 @@ impl Configuration {
             self.raw_conf.pos_cip156_dispute_locked_views,
             self.raw_conf.pos_cip173_transition_view,
         )
+        .with_mainnet_rules(MainnetRules {
+            fix_cip99_transition_view: self
+                .raw_conf
+                .pos_fix_cip99_transition_view,
+            fix_cip99_in_queue_locked_views: self
+                .raw_conf
+                .pos_fix_cip99_in_queue_locked_views,
+            fix_cip99_out_queue_locked_views: self
+                .raw_conf
+                .pos_fix_cip99_out_queue_locked_views,
+            refuse_equal_disputes: self.raw_conf.pos_refuse_equal_disputes,
+        })
     }
 
     fn set_cips(&self, params: &mut CommonParams) {
