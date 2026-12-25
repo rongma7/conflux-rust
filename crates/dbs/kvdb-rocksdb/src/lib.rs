@@ -151,6 +151,36 @@ impl CompactionProfile {
     }
 }
 
+/// The files a database keeps open when the process may not open many more.
+const MIN_MAX_OPEN_FILES: u64 = 512;
+/// Enough for all the files of a mainnet node's block database, which are
+/// about 64 MB each.
+const MAX_MAX_OPEN_FILES: u64 = 10_000;
+
+/// How many files a database keeps open by default.
+///
+/// When a database has more files than this, a read may have to open a file
+/// first, which loads and checks its index and filters again: several times
+/// the cost of the read itself. A quarter of what the process may open leaves
+/// room for the sockets and the other databases.
+fn max_open_files_for_limit(process_limit: u64) -> i32 {
+    (process_limit / 4).clamp(MIN_MAX_OPEN_FILES, MAX_MAX_OPEN_FILES) as i32
+}
+
+#[cfg(unix)]
+fn default_max_open_files() -> i32 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // On failure `limit` stays zero, which gives the minimum.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    max_open_files_for_limit(limit.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn default_max_open_files() -> i32 { max_open_files_for_limit(0) }
+
 /// Database configuration
 #[derive(Clone)]
 pub struct DatabaseConfig {
@@ -192,7 +222,7 @@ impl DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> DatabaseConfig {
         DatabaseConfig {
-            max_open_files: 512,
+            max_open_files: default_max_open_files(),
             memory_budget: None,
             compaction: CompactionProfile::default(),
             columns: 1,
@@ -866,6 +896,15 @@ mod tests {
         let expected_output =
             Some(PathBuf::from("/sys/block/sda/queue/rotational"));
         assert_eq!(rotational_from_df_output(example_df), expected_output);
+    }
+
+    #[test]
+    fn max_open_files_follows_the_process_limit() {
+        assert_eq!(max_open_files_for_limit(0), 512);
+        assert_eq!(max_open_files_for_limit(1024), 512);
+        assert_eq!(max_open_files_for_limit(8192), 2048);
+        assert_eq!(max_open_files_for_limit(524_288), 10_000);
+        assert_eq!(max_open_files_for_limit(u64::MAX), 10_000);
     }
 
     #[test]
