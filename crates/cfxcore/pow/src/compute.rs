@@ -341,14 +341,11 @@ fn hash_compute(
             ) % num_full_pages
         };
 
-        // MIX_NODES
-        for n in 0..MIX_NODES {
-            let tmp_node =
-                calculate_dag_item(index * MIX_NODES as u32 + n as u32, cache);
-
+        let page = calculate_dag_page(index * MIX_NODES as u32, cache);
+        for (mix_node, dag_node) in mix.iter_mut().zip(&page) {
             // NODE_WORDS
             for (a, b) in
-                mix[n].as_words_mut().iter_mut().zip(tmp_node.as_words())
+                mix_node.as_words_mut().iter_mut().zip(dag_node.as_words())
             {
                 *a = fnv_hash(*a, *b);
             }
@@ -406,6 +403,53 @@ fn hash_compute(
     value
 }
 
+/// The `MIX_NODES` items of the dataset from `first_index` on.
+///
+/// An item takes `POW_DATASET_PARENTS` reads at random places of the cache,
+/// each depending on the one before, so the time goes into waiting for memory.
+/// The items do not depend on each other: advancing them together lets their
+/// reads overlap.
+fn calculate_dag_page(first_index: u32, cache: &[Node]) -> [Node; MIX_NODES] {
+    let num_parent_nodes = cache.len() as u32;
+    let mut items: [Node; MIX_NODES] = std::array::from_fn(|n| {
+        let node_index = first_index + n as u32;
+        let mut item = cache[(node_index % num_parent_nodes) as usize].clone();
+        item.as_words_mut()[0] ^= node_index;
+        keccak_512_in_place(&mut item);
+        item
+    });
+
+    for i in 0..POW_DATASET_PARENTS {
+        for (n, item) in items.iter_mut().enumerate() {
+            let node_index = first_index + n as u32;
+            let parent_index = fnv_hash(
+                node_index ^ i,
+                item.as_words()[i as usize % NODE_WORDS],
+            ) % num_parent_nodes;
+            let parent = &cache[parent_index as usize];
+
+            for (a, b) in item.as_words_mut().iter_mut().zip(parent.as_words())
+            {
+                *a = fnv_hash(*a, *b);
+            }
+        }
+    }
+
+    for item in &mut items {
+        keccak_512_in_place(item);
+    }
+    items
+}
+
+fn keccak_512_in_place(node: &mut Node) {
+    let mut hash = [0u8; NODE_BYTES];
+    keccak_512::write(node.as_bytes(), &mut hash);
+    *node.as_bytes_mut() = hash;
+}
+
+/// One item of the dataset, computed by itself: what `calculate_dag_page` is
+/// checked against.
+#[cfg(test)]
 pub fn calculate_dag_item(node_index: u32, cache: &[Node]) -> Node {
     let num_parent_nodes = cache.len();
     let mut ret = cache[node_index as usize % num_parent_nodes].clone();
@@ -431,4 +475,27 @@ pub fn calculate_dag_item(node_index: u32, cache: &[Node]) -> Node {
     ret.as_bytes_mut().copy_from_slice(&tmp);
 
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_its_items() {
+        let builder = CacheBuilder::new();
+        for height in [2, 55_700_000] {
+            let cache = builder.new_cache(height);
+            let num_pages =
+                (get_data_size(height) / (MIX_NODES * NODE_BYTES)) as u32;
+            for page in [0, 1, 12_345, num_pages / 2, num_pages - 1] {
+                let first = page * MIX_NODES as u32;
+                let items = calculate_dag_page(first, &cache);
+                for (n, item) in items.iter().enumerate() {
+                    let alone = calculate_dag_item(first + n as u32, &cache);
+                    assert_eq!(item.as_bytes(), alone.as_bytes());
+                }
+            }
+        }
+    }
 }
