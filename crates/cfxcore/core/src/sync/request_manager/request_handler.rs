@@ -5,7 +5,7 @@
 use crate::{
     message::{Message, SetRequestId},
     sync::{
-        message::{DynamicCapability, KeyContainer},
+        message::{DynamicCapability, GetBlockHashesByEpoch, KeyContainer},
         request_manager::RequestManager,
         synchronization_protocol_handler::ProtocolConfiguration,
         Error,
@@ -65,6 +65,16 @@ impl RequestHandler {
                 ..Default::default()
             },
         );
+    }
+
+    /// The epochs whose hashes are requested from each connected peer and not
+    /// received yet.
+    pub fn epochs_in_flight_by_peer(&self) -> HashMap<NodeId, u64> {
+        self.peers
+            .lock()
+            .iter()
+            .map(|(peer_id, peer)| (*peer_id, peer.num_epochs_in_flight()))
+            .collect()
     }
 
     // Match request for given response.
@@ -279,6 +289,18 @@ impl RequestContainer {
             request_id,
             SynchronizationPeerRequest { message, timed_req },
         );
+    }
+
+    fn num_epochs_in_flight(&self) -> u64 {
+        self.inflight_requests
+            .values()
+            .map(|req| &req.message)
+            .chain(&self.pending_requests)
+            .filter_map(|msg| {
+                msg.request.as_any().downcast_ref::<GetBlockHashesByEpoch>()
+            })
+            .map(|req| req.epochs.len() as u64)
+            .sum()
     }
 
     pub fn append_pending_request(&mut self, msg: RequestMessage) {

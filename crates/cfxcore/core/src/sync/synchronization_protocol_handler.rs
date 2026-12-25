@@ -11,6 +11,9 @@ use crate::{
     light_protocol::Provider as LightProvider,
     message::{decode_msg, Message, MsgId},
     sync::{
+        epoch_window::{
+            EpochWindow, EPOCH_SYNC_BATCH_SIZE, EPOCH_SYNC_MAX_INFLIGHT,
+        },
         message::{
             handle_rlp_message, msgid, Context, DynamicCapability,
             GetBlockHeadersResponse, Heartbeat, NewBlockHashes, StatusV2,
@@ -91,8 +94,6 @@ const EPOCH_SYNC_MAX_RETRY_COUNT: u64 = 20;
 /// If not future epochs can be requested because of `EPOCH_SYNC_MAX_GAP`,
 /// after waiting this timeout we'll request from `best_epoch` again.
 const EPOCH_SYNC_RESTART_TIMEOUT_S: u64 = 60 * 10;
-const EPOCH_SYNC_MAX_INFLIGHT: u64 = 300;
-const EPOCH_SYNC_BATCH_SIZE: u64 = 30;
 const BLOCK_SYNC_MAX_INFLIGHT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -884,8 +885,11 @@ impl SynchronizationProtocolHandler {
             }
         }
 
+        let mut window =
+            EpochWindow::new(self.request_manager.epochs_in_flight_by_peer());
         while self.request_manager.num_epochs_in_flight()
-            < EPOCH_SYNC_MAX_INFLIGHT
+            + EPOCH_SYNC_BATCH_SIZE
+            <= EPOCH_SYNC_MAX_INFLIGHT
             && latest_requested_epoch < my_best_epoch + sync_max_gap
             && (latest_requested_epoch < median_peer_epoch
                 || median_peer_epoch == 0)
@@ -916,20 +920,21 @@ impl SynchronizationProtocolHandler {
 
             // Epoch hashes are not in db, so should be requested from another
             // peer
-            let peer = PeerFilter::new(msgid::GET_BLOCK_HASHES_BY_EPOCH)
+            let peer = window
+                .full_peers()
+                .fold(
+                    PeerFilter::new(msgid::GET_BLOCK_HASHES_BY_EPOCH),
+                    |filter, peer| filter.exclude(*peer),
+                )
                 .with_min_best_epoch(from)
                 .select(&self.syn);
 
-            // no peer has the epoch we need; try later
-            if peer.is_none() {
-                break;
-            }
+            // No peer has the epoch we need, or those that have it are busy.
+            // Try later: every response comes back here.
+            let Some(peer) = peer else { break };
 
             let until = {
-                let max_to_send = EPOCH_SYNC_MAX_INFLIGHT.saturating_sub(
-                    self.request_manager.num_epochs_in_flight(),
-                );
-                let maybe_peer_info = self.syn.get_peer_info(&peer.unwrap());
+                let maybe_peer_info = self.syn.get_peer_info(&peer);
                 if maybe_peer_info.is_err() {
                     // The peer is disconnected after we chose it.
                     // `latest_requested` is not updated, so we just continue to
@@ -940,8 +945,7 @@ impl SynchronizationProtocolHandler {
                 let best_of_this_peer =
                     maybe_peer_info.unwrap().read().best_epoch;
 
-                let until = from + cmp::min(EPOCH_SYNC_BATCH_SIZE, max_to_send);
-                cmp::min(until, best_of_this_peer + 1)
+                cmp::min(from + EPOCH_SYNC_BATCH_SIZE, best_of_this_peer + 1)
             };
 
             let epochs = (from..until).collect::<Vec<u64>>();
@@ -954,8 +958,13 @@ impl SynchronizationProtocolHandler {
                 peer
             );
 
-            self.request_manager
-                .request_epoch_hashes(io, peer, epochs, None);
+            self.request_manager.request_epoch_hashes(
+                io,
+                Some(peer),
+                epochs,
+                None,
+            );
+            window.on_requested(peer, until - from);
             latest_requested_epoch = until - 1;
         }
         *latest_requested = (

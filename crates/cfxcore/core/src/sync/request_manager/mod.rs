@@ -35,7 +35,7 @@ pub use request_handler::{
 };
 use std::{
     cmp::Ordering,
-    collections::{binary_heap::BinaryHeap, HashSet},
+    collections::{binary_heap::BinaryHeap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -185,6 +185,11 @@ impl RequestManager {
         self.inflight_keys
             .read(msgid::GET_BLOCK_HASHES_BY_EPOCH)
             .len() as u64
+    }
+
+    /// The epochs requested from each connected peer and not answered yet.
+    pub fn epochs_in_flight_by_peer(&self) -> HashMap<NodeId, u64> {
+        self.request_handler.epochs_in_flight_by_peer()
     }
 
     pub fn in_flight_blocks(&self) -> HashSet<H256> {
