@@ -32,6 +32,7 @@ class PosRegisterTest(ConfluxTestFramework):
         _, priv_key1 = client1.wait_for_pos_register(priv_key=priv1, legacy=False, should_fail=True)
 
         client0.generate_empty_blocks(1000)
+        sync_blocks(self.nodes)
         pos_identifier2, priv_key2 = client2.wait_for_pos_register(priv_key=priv2, legacy=False)
         sync_blocks(self.nodes)
         client3.wait_for_pos_register(priv_key=priv3, legacy=True, should_fail=True)
