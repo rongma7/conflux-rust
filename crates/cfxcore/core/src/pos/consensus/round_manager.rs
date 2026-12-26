@@ -6,6 +6,7 @@
 // See http://www.gnu.org/licenses/
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
         Arc,
@@ -58,7 +59,7 @@ use crate::pos::{
 };
 
 use super::{
-    block_storage::{BlockReader, BlockRetriever, BlockStore},
+    block_storage::{BlockReader, BlockRetriever, BlockStore, EpochPrefetcher},
     error::VerifyError,
     liveness::{
         proposal_generator::ProposalGenerator,
@@ -188,6 +189,18 @@ impl RoundManager {
             consensus_private_key,
             vrf_private_key,
         }
+    }
+
+    /// Prefetch the blocks of the epochs which end with `ledger_infos`, except
+    /// those of the current epoch.
+    pub fn create_epoch_prefetcher(
+        &self, ledger_infos: &[LedgerInfoWithSignatures],
+    ) -> EpochPrefetcher {
+        EpochPrefetcher::new(
+            self.network.clone(),
+            ledger_infos,
+            self.epoch_state.epoch,
+        )
     }
 
     fn create_block_retriever(&self, author: Author) -> BlockRetriever {
@@ -538,10 +551,12 @@ impl RoundManager {
     /// This can only be used in `EpochManager.start_new_epoch`.
     pub async fn sync_to_ledger_info(
         &mut self, ledger_info: &LedgerInfoWithSignatures,
-        peer_id: AccountAddress,
+        peer_id: AccountAddress, prefetched: HashMap<HashValue, Block>,
     ) -> Result<()> {
         diem_debug!("sync_to_ledger_info: {:?}", ledger_info);
-        let mut retriever = self.create_block_retriever(peer_id);
+        let mut retriever = self
+            .create_block_retriever(peer_id)
+            .with_prefetched(prefetched);
         if !self
             .block_store
             .block_exists(ledger_info.ledger_info().consensus_block_id())

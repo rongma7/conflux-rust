@@ -21,12 +21,22 @@ use diem_crypto::HashValue;
 use diem_logger::prelude::*;
 use diem_types::{
     account_address::AccountAddress, epoch_change::EpochChangeProof,
-    ledger_info::LedgerInfoWithSignatures,
+    epoch_state::EpochState, ledger_info::LedgerInfoWithSignatures,
 };
 use rand::{prelude::*, rng};
-use std::{clone::Clone, time::Duration};
+use std::{
+    clone::Clone,
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
+use tokio::task::JoinHandle;
 
 pub const BLOCK_FETCH_BATCH_MAX_SIZE: u64 = 60;
+
+/// The number of epochs whose blocks are retrieved ahead of the epoch being
+/// executed. A peer keeps only one pending retrieval for each requester, so
+/// this should stay below the usual number of peers.
+const EPOCH_PREFETCH_WINDOW: usize = 4;
 
 #[derive(Debug, PartialEq)]
 /// Whether we need to do block retrieval if we want to insert a Quorum Cert.
@@ -189,6 +199,8 @@ impl BlockStore {
 pub struct BlockRetriever {
     network: ConsensusNetworkSender,
     preferred_peer: Author,
+    /// Blocks which have been retrieved and verified in advance, by id.
+    prefetched: HashMap<HashValue, Block>,
 }
 
 impl BlockRetriever {
@@ -198,7 +210,50 @@ impl BlockRetriever {
         Self {
             network,
             preferred_peer,
+            prefetched: HashMap::new(),
         }
+    }
+
+    /// Serve requests from `prefetched` before asking any peer. The blocks must
+    /// have been verified with the validators of the epoch being synced.
+    pub fn with_prefetched(
+        mut self, prefetched: HashMap<HashValue, Block>,
+    ) -> Self {
+        self.prefetched = prefetched;
+        self
+    }
+
+    /// Retrieve `last_block` and its ancestors back to the first block of its
+    /// epoch. If the peers fail to provide all of them, the blocks retrieved so
+    /// far are returned.
+    async fn retrieve_epoch_blocks(
+        &mut self, last_block: HashValue,
+    ) -> HashMap<HashValue, Block> {
+        let mut epoch_blocks = HashMap::new();
+        let mut next_id = last_block;
+        loop {
+            let blocks = match self
+                .request_block(BLOCK_FETCH_BATCH_MAX_SIZE, next_id)
+                .await
+            {
+                Ok(blocks) => blocks,
+                Err(e) => {
+                    diem_debug!("retrieve_epoch_blocks: error={:?}", e);
+                    break;
+                }
+            };
+            let earliest = blocks.last().expect("checked by retriever");
+            next_id = earliest.parent_id();
+            // The parent of the first block is the virtual genesis block of the
+            // epoch, which is not retrieved.
+            let finished =
+                earliest.quorum_cert().certified_block().round() == 0;
+            epoch_blocks.extend(blocks.into_iter().map(|b| (b.id(), b)));
+            if finished {
+                break;
+            }
+        }
+        epoch_blocks
     }
 
     /// Retrieve chain of n blocks for given QC
@@ -234,6 +289,11 @@ impl BlockRetriever {
     async fn request_block(
         &mut self, num_blocks: u64, block_id: HashValue,
     ) -> anyhow::Result<Vec<Block>> {
+        let blocks = take_chain(&mut self.prefetched, block_id, num_blocks);
+        if !blocks.is_empty() {
+            return Ok(blocks);
+        }
+
         let mut peers: Vec<AccountAddress> = self
             .network
             .network_sender()
@@ -308,6 +368,130 @@ impl BlockRetriever {
     }
 }
 
+/// Remove the block `block_id` and its ancestors from `blocks`, `num_blocks` at
+/// most, and return them from child to parent.
+fn take_chain(
+    blocks: &mut HashMap<HashValue, Block>, block_id: HashValue,
+    num_blocks: u64,
+) -> Vec<Block> {
+    let mut chain = Vec::new();
+    let mut next_id = block_id;
+    while (chain.len() as u64) < num_blocks {
+        let Some(block) = blocks.remove(&next_id) else {
+            break;
+        };
+        next_id = block.parent_id();
+        chain.push(block);
+    }
+    chain
+}
+
+/// Retrieves the blocks of the coming epochs in the background, while the
+/// blocks of the current one are executed.
+///
+/// It only saves the waiting for peers: the blocks are executed and committed
+/// in the same order and with the same checks as without it, and an epoch it
+/// fails to retrieve is retrieved when it is synced.
+pub struct EpochPrefetcher {
+    network: ConsensusNetworkSender,
+    /// The epochs not requested yet, each with the id of its last block.
+    waiting: VecDeque<(EpochState, HashValue)>,
+    in_flight: VecDeque<(EpochState, JoinHandle<HashMap<HashValue, Block>>)>,
+}
+
+impl EpochPrefetcher {
+    /// `ledger_infos` are the ending ledger infos of consecutive epochs, from
+    /// an `EpochChangeProof` that has been verified. The epochs up to
+    /// `current_epoch` are not prefetched.
+    pub fn new(
+        network: ConsensusNetworkSender,
+        ledger_infos: &[LedgerInfoWithSignatures], current_epoch: u64,
+    ) -> Self {
+        let mut prefetcher = Self {
+            network,
+            waiting: epochs_to_prefetch(ledger_infos, current_epoch),
+            in_flight: VecDeque::new(),
+        };
+        prefetcher.fill_window();
+        prefetcher
+    }
+
+    /// Return the blocks retrieved for the epoch of `epoch_state`, by id, and
+    /// go on with the epochs after it.
+    pub async fn take(
+        &mut self, epoch_state: &EpochState,
+    ) -> HashMap<HashValue, Block> {
+        while let Some((state, task)) = self.in_flight.pop_front() {
+            if state.epoch > epoch_state.epoch {
+                self.in_flight.push_front((state, task));
+                break;
+            }
+            self.fill_window();
+            // The blocks have been verified with the validators in `state`.
+            if state == *epoch_state {
+                return task.await.unwrap_or_default();
+            }
+            task.abort();
+        }
+        HashMap::new()
+    }
+
+    fn fill_window(&mut self) {
+        while self.in_flight.len() < EPOCH_PREFETCH_WINDOW {
+            let Some((epoch_state, last_block)) = self.waiting.pop_front()
+            else {
+                break;
+            };
+            let network = self.network.with_validators(&epoch_state);
+            let task = tokio::spawn(async move {
+                let peer = network
+                    .network_sender()
+                    .protocol_handler
+                    .pos_peer_mapping
+                    .read()
+                    .keys()
+                    .choose(&mut rng())
+                    .cloned();
+                match peer {
+                    Some(peer) => {
+                        BlockRetriever::new(network, peer)
+                            .retrieve_epoch_blocks(last_block)
+                            .await
+                    }
+                    None => HashMap::new(),
+                }
+            });
+            self.in_flight.push_back((epoch_state, task));
+        }
+    }
+}
+
+impl Drop for EpochPrefetcher {
+    fn drop(&mut self) {
+        for (_, task) in &self.in_flight {
+            task.abort();
+        }
+    }
+}
+
+/// The epochs after `current_epoch` which end with one of `ledger_infos`, each
+/// with the id of its last block. The validators of an epoch are in the ledger
+/// info before it.
+fn epochs_to_prefetch(
+    ledger_infos: &[LedgerInfoWithSignatures], current_epoch: u64,
+) -> VecDeque<(EpochState, HashValue)> {
+    ledger_infos
+        .windows(2)
+        .filter_map(|pair| {
+            let epoch_state = pair[0].ledger_info().next_epoch_state()?;
+            let ending = pair[1].ledger_info();
+            (epoch_state.epoch == ending.epoch()
+                && epoch_state.epoch > current_epoch)
+                .then(|| (epoch_state.clone(), ending.consensus_block_id()))
+        })
+        .collect()
+}
+
 // Max timeout is 16s=RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
 const RETRIEVAL_INITIAL_TIMEOUT: Duration = Duration::from_millis(1000);
 const RETRIEVAL_MAX_EXP: u32 = 4;
@@ -319,4 +503,108 @@ fn retrieval_timeout(attempt: u32) -> Duration {
     assert!(attempt > 0, "retrieval_timeout attempt can't be 0");
     let exp = RETRIEVAL_MAX_EXP.min(attempt - 1); // [0..RETRIEVAL_MAX_EXP]
     RETRIEVAL_INITIAL_TIMEOUT * 2_u32.pow(exp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{epochs_to_prefetch, take_chain};
+    use consensus_types::{
+        block::Block, quorum_cert::QuorumCert, vote_data::VoteData,
+    };
+    use diem_crypto::HashValue;
+    use diem_types::{
+        block_info::BlockInfo,
+        epoch_state::EpochState,
+        ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    fn block_info(epoch: u64, round: u64, id: HashValue) -> BlockInfo {
+        BlockInfo::new(epoch, round, id, HashValue::zero(), 0, 0, None, None)
+    }
+
+    /// Blocks of rounds `1..=len`, from parent to child.
+    fn chain(len: u64) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        for round in 1..=len {
+            let parent_id = blocks.last().map_or(HashValue::zero(), |b| b.id());
+            let certified = block_info(1, round - 1, parent_id);
+            let vote_data = VoteData::new(certified.clone(), certified);
+            let ledger_info = LedgerInfoWithSignatures::new(
+                LedgerInfo::new(BlockInfo::empty(), HashValue::zero()),
+                BTreeMap::new(),
+            );
+            blocks.push(Block::new_nil(
+                round,
+                QuorumCert::new(vote_data, ledger_info),
+            ));
+        }
+        blocks
+    }
+
+    #[test]
+    fn take_chain_returns_child_to_parent_and_removes() {
+        let blocks = chain(5);
+        let mut map: HashMap<_, _> =
+            blocks.iter().map(|b| (b.id(), b.clone())).collect();
+        let rounds = |chain: Vec<Block>| {
+            chain.iter().map(|b| b.round()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(rounds(take_chain(&mut map, blocks[4].id(), 1)), [5]);
+        assert_eq!(rounds(take_chain(&mut map, blocks[3].id(), 2)), [4, 3]);
+        // It stops at the end of what was prefetched.
+        assert_eq!(rounds(take_chain(&mut map, blocks[1].id(), 60)), [2, 1]);
+        assert!(map.is_empty());
+        assert!(take_chain(&mut map, blocks[1].id(), 60).is_empty());
+    }
+
+    #[test]
+    fn take_chain_stops_at_a_missing_block() {
+        let blocks = chain(4);
+        let mut map: HashMap<_, _> = blocks
+            .iter()
+            .filter(|b| b.round() != 2)
+            .map(|b| (b.id(), b.clone()))
+            .collect();
+
+        let taken = take_chain(&mut map, blocks[3].id(), 60);
+        assert_eq!(taken.len(), 2);
+        assert!(map.contains_key(&blocks[0].id()));
+    }
+
+    #[test]
+    fn epochs_are_paired_with_the_validators_before_them() {
+        let ending = |epoch: u64| {
+            let mut next = EpochState::empty();
+            next.epoch = epoch + 1;
+            let info = BlockInfo::new(
+                epoch,
+                60,
+                HashValue::sha3_256_of(&epoch.to_be_bytes()),
+                HashValue::zero(),
+                0,
+                0,
+                Some(next),
+                None,
+            );
+            LedgerInfoWithSignatures::new(
+                LedgerInfo::new(info, HashValue::zero()),
+                BTreeMap::new(),
+            )
+        };
+        let infos: Vec<_> = (3..8).map(ending).collect();
+
+        let epochs = epochs_to_prefetch(&infos, 5);
+        assert_eq!(
+            epochs
+                .iter()
+                .map(|(state, id)| (state.epoch, *id))
+                .collect::<Vec<_>>(),
+            [6u64, 7].map(|e| (e, HashValue::sha3_256_of(&e.to_be_bytes())))
+        );
+        // A proof of the current epoch alone, as in normal operation, asks for
+        // nothing.
+        assert!(epochs_to_prefetch(&infos[2..3], 5).is_empty());
+    }
 }

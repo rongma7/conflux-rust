@@ -22,7 +22,7 @@ use consensus_types::{
 use diem_logger::prelude::*;
 use diem_types::{
     account_address::AccountAddress, epoch_change::EpochChangeProof,
-    validator_verifier::ValidatorVerifier,
+    epoch_state::EpochState, validator_verifier::ValidatorVerifier,
 };
 use network::node_table::NodeId;
 
@@ -101,6 +101,16 @@ impl ConsensusNetworkSender {
             network_sender,
             validators,
         }
+    }
+
+    /// The same sender, verifying the responses with the validators of
+    /// `epoch_state`.
+    pub fn with_validators(&self, epoch_state: &EpochState) -> Self {
+        Self::new(
+            self.author,
+            self.network_sender.clone(),
+            epoch_state.verifier().clone(),
+        )
     }
 
     pub fn network_sender(&self) -> &NetworkSender { &self.network_sender }

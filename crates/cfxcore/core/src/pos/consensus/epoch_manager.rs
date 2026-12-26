@@ -317,10 +317,20 @@ impl EpochManager {
             "Received verified epoch change",
         );
 
-        for ledger_info in proof.get_all_ledger_infos() {
+        let ledger_infos = proof.get_all_ledger_infos();
+        let mut prefetcher =
+            self.processor_mut().create_epoch_prefetcher(&ledger_infos);
+        for ledger_info in ledger_infos {
             let p = self.processor_mut();
             if ledger_info.ledger_info().epoch() == p.epoch_state().epoch {
-                p.sync_to_ledger_info(&ledger_info, peer_id).await?;
+                let prefetched = prefetcher.take(p.epoch_state()).await;
+                diem_info!(
+                    epoch = p.epoch_state().epoch,
+                    prefetched_blocks = prefetched.len(),
+                    "Sync to the end of the epoch",
+                );
+                p.sync_to_ledger_info(&ledger_info, peer_id, prefetched)
+                    .await?;
                 let epoch_state = self.latest_epoch_state();
                 self.start_processor_with_epoch_state(epoch_state).await;
             } else {

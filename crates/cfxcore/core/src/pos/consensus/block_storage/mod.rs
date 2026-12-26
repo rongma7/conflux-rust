@@ -15,7 +15,10 @@ use std::sync::Arc;
 mod block_store;
 mod block_tree;
 
-pub use block_store::{sync_manager::BlockRetriever, BlockStore};
+pub use block_store::{
+    sync_manager::{BlockRetriever, EpochPrefetcher},
+    BlockStore,
+};
 use consensus_types::{block::Block, sync_info::SyncInfo};
 
 pub trait BlockReader: Send + Sync {
