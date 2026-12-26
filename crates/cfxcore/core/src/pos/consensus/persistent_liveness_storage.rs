@@ -328,7 +328,9 @@ impl PersistentLivenessStorage for StorageWriteProxy {
         // find the block corresponding to storage latest ledger info
         let startup_info = self
             .pos_ledger_db
-            .get_startup_info(true)
+            // The PoS state is not part of the recovery data, and reading it
+            // back at the start of every epoch is slow.
+            .get_startup_info(false)
             .expect("unable to read ledger info from storage")
             .expect("startup info is None");
         diem_debug!("startup_info={:?}", startup_info);
@@ -338,10 +340,8 @@ impl PersistentLivenessStorage for StorageWriteProxy {
             .committed_tree_state
             .ledger_frozen_subtree_hashes
             .clone();
-        let root_executed_trees = ExecutedTrees::new_with_pos_state(
-            startup_info.committed_tree_state,
-            startup_info.committed_pos_state,
-        );
+        let root_executed_trees =
+            ExecutedTrees::from(startup_info.committed_tree_state);
         let mut initial_data = RecoveryData::new(
             last_vote,
             &storage_ledger,
