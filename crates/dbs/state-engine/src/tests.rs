@@ -457,8 +457,13 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
     // The height the fork branches off the main line at.
     let mut fork_base = 0u64;
     let mut confirmed = 0u64;
-    // The openable lower bound.
+    // The maintained height: the recorded runs read older epochs down to it.
     let mut bound = 0u64;
+    // The openable lower bound, one to two periods further down.
+    let mut openable = 0u64;
+    // The snapshot the lowest openable period is built on: the old engine
+    // had dropped it by then unless its rule for sync kept it.
+    let mut base_snapshot: Option<(u64, bool)> = None;
     let mut compared = 0usize;
     let mut next_id = 1u64;
 
@@ -571,12 +576,55 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
                 };
                 cov.collections += 1;
                 let new_bound = new.notify_state_confirmed(&view);
-                bound = new_bound.max(confirmed.saturating_sub(N as u64));
-                t.add(SYNC, &new_bound.to_be_bytes());
+                bound = confirmed.saturating_sub(N as u64);
+                t.add(SYNC, &bound.to_be_bytes());
+                // The first epoch after the snapshot the maintained state is
+                // built on, as the old engine had it.
+                let n = N as u64;
+                let snapshot =
+                    (bound.saturating_sub(1) / n * n).saturating_sub(n);
+                let expect = if snapshot == 0 { 0 } else { snapshot + 1 };
+                assert_eq!(new_bound, expect, "confirmed {}", confirmed);
+                if new_bound != openable {
+                    openable = new_bound;
+                    base_snapshot =
+                        snapshot.checked_sub(n).filter(|h| *h > 0).map(|h| {
+                            let rule = EngineConfig::new(new_dir.clone(), N)
+                                .sync_snapshots;
+                            (h, rule.keep(h, n, view.checkpoint, era))
+                        });
+                }
                 new.wait_for_snapshots();
+                // All of it answers reads, and proofs that check against
+                // the epoch's roots.
+                for h in openable..=bound {
+                    let id = pivot[h as usize];
+                    let state = new.view(&id).unwrap().unwrap_or_else(|| {
+                        panic!("epoch {} above {} is closed", h, openable)
+                    });
+                    for desc in &pool.keys {
+                        assert_eq!(
+                            desc.with(|k| state.get(k)).unwrap(),
+                            desc.with(|k| state.get_with_proof(k)).unwrap().0,
+                        );
+                    }
+                    compare_proofs(
+                        &new,
+                        id,
+                        &pool,
+                        "maintained",
+                        &mut ProofCoverage::default(),
+                        &mut Transcript::new("not recorded"),
+                    );
+                }
                 for h in (N as u64..confirmed).step_by(N as usize) {
                     let id = pivot[h as usize];
-                    match served(&*new, &id) {
+                    let mut answer = served(&*new, &id);
+                    if base_snapshot == Some((h, false)) {
+                        assert!(answer.is_some(), "snapshot {} is gone", h);
+                        answer = None;
+                    }
+                    match answer {
                         Some((root, keys, values)) => {
                             cov.sync_served += 1;
                             t.add(SYNC, root.as_bytes());
@@ -598,7 +646,7 @@ fn run_chain(name: &str, seed: u8, epochs: usize, era: u64) -> Coverage {
             cov.restarts += 1;
             // Nothing the engine still has to answer for was lost.
             for (h, e) in pivot.iter().enumerate() {
-                if h as u64 >= bound {
+                if h as u64 >= openable {
                     assert!(
                         new.usable_as_base(e).unwrap(),
                         "seed {} step {}: main epoch at height {} lost in a restart",
@@ -950,8 +998,8 @@ fn genesis_opens_after_collection_and_restart() {
         pivot.push(id);
     }
     engine.wait_for_snapshots();
-    // Confirmed epoch by epoch, as consensus does; one more period than
-    // that is kept by default.
+    // Confirmed epoch by epoch, as consensus does. One more period than
+    // that is maintained by default, on the snapshot at 2N.
     let mut bound = 0;
     for height in 0..=5 * N as u64 {
         bound = engine.notify_state_confirmed(&Confirmed {
@@ -962,7 +1010,7 @@ fn genesis_opens_after_collection_and_restart() {
         });
         engine.wait_for_flat_confirmation();
     }
-    assert_eq!(bound, 4 * N as u64);
+    assert_eq!(bound, 2 * N as u64 + 1);
     let (id, changeset, meta, root) = genesis.unwrap();
     assert!(
         !engine.flat.is_readable(&id.0).unwrap(),

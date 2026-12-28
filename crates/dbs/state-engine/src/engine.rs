@@ -48,7 +48,9 @@ pub struct EngineConfig {
     pub path: PathBuf,
     /// N, the length of a snapshot period.
     pub snapshot_epoch_count: u32,
-    /// How many periods below the confirmed height stay openable.
+    /// How many periods below the confirmed height are maintained; what
+    /// stays openable reaches one to two periods further down, see
+    /// `first_openable_height`.
     pub additional_maintained_snapshot_count: u32,
     /// Below the confirmed height, the delta tries kept in memory: those of
     /// period ends and of heights that are multiples of this; the others
@@ -105,7 +107,9 @@ pub struct SyncSnapshots {
 impl SyncSnapshots {
     /// Whether the main-chain snapshot at `height` stays: the old engine's
     /// `extra_snapshots_to_keep_predicate`.
-    fn keep(&self, height: u64, n: u64, checkpoint: u64, era: u64) -> bool {
+    pub(crate) fn keep(
+        &self, height: u64, n: u64, checkpoint: u64, era: u64,
+    ) -> bool {
         if !self.stable_checkpoint {
             return false;
         }
@@ -179,6 +183,10 @@ pub struct StateEngine {
     flat_confirming: Arc<AtomicBool>,
     /// The openable lower bound published by the last collection.
     bound: AtomicU64,
+    /// The maintained height the last collection ran for. The bound moves
+    /// once a period; the tries below the confirmed height go with every
+    /// confirmation.
+    collected_for: AtomicU64,
     /// The snapshots kept for sync below the openable bound, by height.
     pub(crate) sync_kept: Mutex<HashMap<EpochId, u64>>,
     /// The intermediate height of the bound when the kept snapshots were
@@ -201,6 +209,19 @@ struct Making {
 }
 
 fn err(msg: impl Into<String>) -> Error { Error::Msg(msg.into()) }
+
+/// The lowest height that stays openable when the state at `maintained` has
+/// to be kept: the first epoch after the snapshot that state is built on.
+/// This is between one and two periods below `maintained`, and moves one
+/// period at a time. Nodes have always answered reads that far back.
+fn first_openable_height(maintained: u64, n: u32) -> u64 {
+    let intermediate =
+        maintained - crate::node::delta_height(maintained, n) as u64;
+    match intermediate.saturating_sub(n as u64) {
+        0 => 0,
+        snapshot => snapshot + 1,
+    }
+}
 
 /// The delta trie key of a plain key.
 fn delta_key(
@@ -270,6 +291,7 @@ impl StateEngine {
             flat_confirmed: AtomicU64::new(flat_confirmed),
             flat_confirming: Default::default(),
             bound: AtomicU64::new(0),
+            collected_for: AtomicU64::new(0),
             sync_kept: Mutex::new(sync_kept),
             sync_period: AtomicU64::new(sync_period),
         };
@@ -1095,20 +1117,22 @@ impl StorageEngine for StateEngine {
         self.confirm_flat(view);
         let gap = self.config.additional_maintained_snapshot_count as u64
             * self.n() as u64;
-        let bound = view.confirmed_height().saturating_sub(gap);
+        let maintained = view.confirmed_height().saturating_sub(gap);
         let current = self.bound.load(Ordering::Acquire);
+        let bound = first_openable_height(maintained, self.n()).max(current);
         debug!(
             "state engine: state confirmed at height {}, \
              first_available_state_height {}",
             view.confirmed_height(),
-            bound.max(current)
+            bound
         );
-        if bound <= current {
+        if maintained <= self.collected_for.load(Ordering::Acquire) {
             return current;
         }
         match self.collect(bound, view) {
             Ok(()) => {
                 self.bound.store(bound, Ordering::Release);
+                self.collected_for.store(maintained, Ordering::Release);
                 bound
             }
             Err(e) => {
