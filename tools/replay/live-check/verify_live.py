@@ -29,6 +29,8 @@ DEFERRED = 5
 BASE32 = "abcdefghjkmnprstuvwxyz0123456789"
 # How far below the latest state to read; states are kept at least 4000 deep.
 DEPTHS = (120, 1000, 2000, 3500)
+# A proof also needs the state root of a period before, so half as deep.
+PROOF_DEPTHS = (120, 700, 1300, 1800)
 
 
 class Tee:
@@ -137,7 +139,7 @@ def state_roots(public, latest, period):
     """Epochs to probe and the roots of them and of a period before, from the
     headers of the public node that blame nobody."""
     roots, epochs = {}, []
-    for depth in DEPTHS:
+    for depth in PROOF_DEPTHS:
         for epoch in range(latest - depth, latest - depth + 40):
             found = {}
             for e in (epoch, epoch - period):
@@ -150,7 +152,7 @@ def state_roots(public, latest, period):
                 roots.update(found)
                 epochs.append(epoch)
                 break
-    if len(epochs) != len(DEPTHS):
+    if len(epochs) != len(PROOF_DEPTHS):
         raise SystemExit("could not find headers without blame")
     return roots, epochs
 
@@ -158,7 +160,7 @@ def state_roots(public, latest, period):
 def recent_accounts(node, public_evm, latest, count):
     """Accounts of the transactions of the last epochs."""
     core, evm = set(), set()
-    for epoch in range(latest - 60, latest - 20):
+    for epoch in range(latest - 20, latest - 1500, -1):
         if len(core) < count:
             for h in node.call("cfx_getBlocksByEpoch", hex(epoch)):
                 block = node.call("cfx_getBlockByHash", h, True)
@@ -167,7 +169,7 @@ def recent_accounts(node, public_evm, latest, count):
                               tx.get("contractCreated")):
                         if a:
                             core.add(simple_address(a))
-        if public_evm and len(evm) < count:
+        if public_evm and len(evm) < count and epoch > latest - 120:
             block = public_evm.call("eth_getBlockByNumber", hex(epoch), True)
             for tx in (block or {}).get("transactions", []):
                 evm.update(a.lower() for a in (tx["from"], tx["to"]) if a)
@@ -196,6 +198,9 @@ def normal(value):
 def equal(a, b):
     """Same answers; of two objects, the fields both versions have."""
     a, b = normal(a), normal(b)
+    # An empty slot is null or 0x.
+    if a in (None, "0x") and b in (None, "0x"):
+        return True
     if isinstance(a, dict) and isinstance(b, dict):
         common = a.keys() & b.keys()
         return bool(common) and all(a[k] == b[k] for k in common)
