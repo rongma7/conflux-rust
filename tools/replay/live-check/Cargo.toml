@@ -1,0 +1,29 @@
+[package]
+name = "cfx-live-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+hex = "0.4"
+parking_lot = "0.12"
+rand = "0.9"
+rand_08 = { package = "rand", version = "0.8.6" }
+rlp = "0.6"
+rlp-derive = "0.2"
+
+cfx-addr = { path = "../../../crates/cfx_addr" }
+cfx-internal-common = { path = "../../../crates/cfxcore/internal_common" }
+cfx-replay = { path = ".." }
+cfx-state-trie = { path = "../../../crates/dbs/state-trie" }
+cfx-storage = { path = "../../../crates/dbs/storage" }
+cfx-types = { path = "../../../crates/cfx_types" }
+cfxcore = { path = "../../../crates/cfxcore/core" }
+diem-crypto = { path = "../../../crates/pos/crypto/crypto" }
+diem-types = { path = "../../../crates/pos/types/types" }
+network = { path = "../../../crates/network" }
+primitives = { path = "../../../crates/primitives" }
+priority-send-queue = { path = "../../../crates/util/priority-send-queue" }

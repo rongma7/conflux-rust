@@ -69,3 +69,20 @@ On a local chain the node runs the same state engine, so part 1 checks the
 replay tool, not the engine. Part 2 checks the import against minimal-mpt's
 layers. The engine itself is checked against mainnet data, which the old
 engine produced.
+
+## Checking a running node
+
+`live-check/` checks the state a running node serves against a public node of
+the same chain. It only reads.
+
+    cargo build --release -p cfx-live-check
+    target/release/sample-keys --checkpoint <ckpt_H.bin> > keys.txt
+    python3 live-check/verify_live.py --keys keys.txt \
+        --probe target/release/light-probe --log <node log>
+
+`sample-keys` draws random keys of every kind and space from a checkpoint.
+`light-probe` connects to the node's P2P port as a light client and checks the
+proof of each key against the state roots in the headers of the public node.
+`verify_live.py` runs the probe, then reads the core space keys over RPC from
+both nodes and compares the answers. The exit code is 0 only if every proof
+holds and every answer is the same.

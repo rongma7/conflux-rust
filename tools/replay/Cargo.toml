@@ -37,7 +37,7 @@ secret-store = { path = "../../crates/secret_store" }
 profile = ["dep:pprof"]
 
 [workspace]
-members = [".", "cfxpack"]
+members = [".", "cfxpack", "live-check"]
 
 [patch.crates-io]
 # The same patches as the main workspace.
