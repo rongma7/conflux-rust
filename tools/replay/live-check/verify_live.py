@@ -31,6 +31,21 @@ BASE32 = "abcdefghjkmnprstuvwxyz0123456789"
 DEPTHS = (120, 1000, 2000, 3500)
 
 
+class Tee:
+    """Standard output, copied to a file."""
+
+    def __init__(self, path):
+        self.out, self.file = sys.stdout, open(path, "a")
+
+    def write(self, text):
+        self.out.write(text)
+        self.file.write(text)
+
+    def flush(self):
+        self.out.flush()
+        self.file.flush()
+
+
 class RpcError(Exception):
     pass
 
@@ -151,7 +166,7 @@ def recent_accounts(node, public_evm, latest, count):
                     for a in (tx["from"], tx.get("to") or
                               tx.get("contractCreated")):
                         if a:
-                            core.add(a)
+                            core.add(simple_address(a))
         if public_evm and len(evm) < count:
             block = public_evm.call("eth_getBlockByNumber", hex(epoch), True)
             for tx in (block or {}).get("transactions", []):
@@ -159,12 +174,23 @@ def recent_accounts(node, public_evm, latest, count):
     return sorted(core)[:count], sorted(evm)[:count]
 
 
+def simple_address(address):
+    """`cfx:aa..` of either way to write an address, `CFX:TYPE.USER:AA..`."""
+    parts = address.lower().split(":")
+    if len(parts) == 3 and parts[1].startswith("type."):
+        del parts[1]
+    return ":".join(parts)
+
+
 def normal(value):
+    """One way to write what nodes of other versions write in another."""
     if isinstance(value, dict):
         return {k: normal(v) for k, v in value.items()}
     if isinstance(value, list):
         return [normal(v) for v in value]
-    return value.lower() if isinstance(value, str) else value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return hex(value)
+    return simple_address(value) if isinstance(value, str) else value
 
 
 def equal(a, b):
@@ -195,7 +221,8 @@ def rpc_tasks(keys, recent):
             add(name, "cfx_getAccount", address)
         elif kind == "storage":
             if len(slot) == 66:
-                add(name, "cfx_getStorageAt", address, slot)
+                # Some nodes refuse leading zeros.
+                add(name, "cfx_getStorageAt", address, hex(int(slot, 16)))
         elif kind == "storage-root":
             contract(pool, address)
         elif kind == "code":
@@ -311,6 +338,9 @@ def main():
     p.add_argument("--only", choices=("proofs", "reads"))
     args = p.parse_args()
 
+    out_dir = tempfile.mkdtemp(prefix="verify-" + time.strftime("%m%d-%H%M-"),
+                               dir=HERE)
+    sys.stdout = Tee(os.path.join(out_dir, "output.txt"))
     node, public = Rpc(args.node), Rpc(args.public, args.qps)
     evm = Rpc(args.public_evm, args.qps) if args.public_evm else None
     latest = int(node.call("cfx_epochNumber", "latest_state"), 16)
@@ -327,8 +357,6 @@ def main():
           % (len(core), len(evm_accounts)), flush=True)
 
     ok = True
-    out_dir = tempfile.mkdtemp(prefix="verify-" + time.strftime("%m%d-%H%M-"),
-                               dir=HERE)
     if args.only != "reads":
         print("\n== 1. light client proofs", flush=True)
         roots, epochs = state_roots(public, latest, args.period)
@@ -344,11 +372,14 @@ def main():
         with open(keys_file, "w") as f:
             f.writelines(r + "\n" for r in rows)
         node_id = args.node_id or logged_node_id(args.log)
-        r = subprocess.run(
+        r = subprocess.Popen(
             [args.probe, "--node", args.node_p2p, "--id", node_id,
              "--genesis", genesis, "--keys", keys_file, "--roots", roots_file,
-             "--period", str(args.period)] + args.probe_arg)
-        ok &= r.returncode == 0
+             "--period", str(args.period)] + args.probe_arg,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in r.stdout:
+            print(line, end="", flush=True)
+        ok &= r.wait() == 0
     if args.only != "proofs":
         print("\n== 2. RPC reads", flush=True)
         tasks = rpc_tasks(keys, core)
@@ -362,7 +393,7 @@ def main():
         ok &= bad == 0
         if bad:
             print("details in " + path)
-    print("\nRESULT: " + ("PASS" if ok else "NOT CLEAN, see above"))
+    print("\nRESULT: " + ("PASS" if ok else "NOT CLEAN, see above"), flush=True)
     sys.exit(0 if ok else 1)
 
 
