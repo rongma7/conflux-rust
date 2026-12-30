@@ -2240,7 +2240,7 @@ dependencies = [
 [[package]]
 name = "cfx-storage2"
 version = "0.1.0"
-source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=e96967e#e96967ed5325807664e700f9686fab8f90e6590e"
+source = "git+https://github.com/Conflux-Chain/cfx-storage2.git?rev=66f24c2#66f24c2f379f8a3eed1c24e11de533f42a131e0f"
 dependencies = [
  "auto_impl",
  "bincode",

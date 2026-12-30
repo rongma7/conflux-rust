@@ -297,15 +297,38 @@ fn an_import_dropped_unfinished_is_aborted() {
             .chunk(vec![(b"a".to_vec().into(), b"7".to_vec().into())])
             .unwrap();
     }
-    // The store goes back to its historical tip (none here), reopened: the
-    // pending part is dropped too.
+    // The store is as it was before the import, the pending part included.
     assert_eq!(store.historical_tip().unwrap(), None);
     assert!(!store.is_readable(&id(7)).unwrap());
-    assert!(!store.is_readable(&id(1)).unwrap());
+    assert_eq!(get(&store, 1, "g").as_deref(), Some("1"));
+    assert_eq!(get(&store, 1, "a"), None);
     assert_eq!(
-        store.commit(None, id(2), vec![set("g", "2")]).unwrap(),
+        store
+            .commit(Some(id(1)), id(2), vec![set("g", "2")])
+            .unwrap(),
         CommitOutcome::Added
     );
+}
+
+/// A snapshot sync changing its target begins the new import before it drops
+/// the old one.
+#[test]
+fn an_import_replaced_does_not_abort_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FlatStore::open(dir.path()).unwrap());
+    let mut old = store.begin_import_shared(&id(7), 100).unwrap();
+    old.chunk(vec![(Box::from(*b"old"), Box::from(*b"1"))])
+        .unwrap();
+    let mut new = store.begin_import_shared(&id(8), 200).unwrap();
+    drop(old);
+    new.chunk(vec![(Box::from(*b"new"), Box::from(*b"2"))])
+        .unwrap();
+    new.finish().unwrap();
+    assert_eq!(
+        store.get(&id(8), b"new").unwrap().as_deref(),
+        Some(&b"2"[..])
+    );
+    assert_eq!(store.get(&id(8), b"old").unwrap(), None);
 }
 
 #[test]

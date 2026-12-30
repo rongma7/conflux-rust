@@ -195,6 +195,9 @@ pub struct FlatStore {
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// The store is being dropped: a reclamation stops between batches.
     closing: Arc<AtomicBool>,
+    /// Which import of the store's life is the last begun; changed holding
+    /// `storage`.
+    last_import: AtomicU64,
     /// The limits of each batch of a reclamation.
     reclaim_limits: ReclaimLimits,
     /// The limits of each batch a confirmation writes to the history.
@@ -319,6 +322,7 @@ impl FlatStore {
             reclaim_running: Default::default(),
             threads: Default::default(),
             closing: Default::default(),
+            last_import: Default::default(),
             reclaim_limits: ReclaimLimits::default(),
             confirm_limits: ConfirmLimits::default(),
             read_waits: Default::default(),
@@ -767,10 +771,11 @@ impl FlatStore {
     pub fn begin_import(
         &self, commit: &CommitId, height: u64,
     ) -> Result<ImportSession<&Self>> {
-        let import = self.begin_import_raw(commit, height)?;
+        let (import, number) = self.begin_import_raw(commit, height)?;
         Ok(ImportSession {
             store: self,
             import: Some(import),
+            number,
         })
     }
 
@@ -779,10 +784,11 @@ impl FlatStore {
     pub fn begin_import_shared(
         self: &Arc<Self>, commit: &CommitId, height: u64,
     ) -> Result<ImportSession<Arc<Self>>> {
-        let import = self.begin_import_raw(commit, height)?;
+        let (import, number) = self.begin_import_raw(commit, height)?;
         Ok(ImportSession {
             store: self.clone(),
             import: Some(import),
+            number,
         })
     }
 
@@ -790,12 +796,14 @@ impl FlatStore {
     /// one is.
     fn begin_import_raw(
         &self, commit: &CommitId, height: u64,
-    ) -> Result<FlatImport> {
+    ) -> Result<(FlatImport, u64)> {
         let _serial = self.confirmations.lock();
-        self.storage
-            .write()
+        let mut storage = self.storage.write();
+        let import = storage
             .begin_import(to_s2(commit), height)
-            .map_err(backend_err)
+            .map_err(backend_err)?;
+        let number = self.last_import.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok((import, number))
     }
 
     fn spawn_background(
@@ -861,6 +869,8 @@ impl Drop for FlatStore {
 pub struct ImportSession<S: Deref<Target = FlatStore>> {
     store: S,
     import: Option<FlatImport>,
+    /// Which import of the store's life this is.
+    number: u64,
 }
 
 impl<S: Deref<Target = FlatStore>> ImportSession<S> {
@@ -896,7 +906,13 @@ impl<S: Deref<Target = FlatStore>> ImportSession<S> {
 impl<S: Deref<Target = FlatStore>> Drop for ImportSession<S> {
     fn drop(&mut self) {
         if self.import.take().is_some() {
-            if let Err(e) = self.store.storage.write().abort_import() {
+            let mut storage = self.store.storage.write();
+            // An import begun since has removed this one, and is not this
+            // session's to abort.
+            if self.store.last_import.load(Ordering::Relaxed) != self.number {
+                return;
+            }
+            if let Err(e) = storage.abort_import() {
                 log::warn!("flat store: aborting an import failed: {:?}", e);
             }
         }
