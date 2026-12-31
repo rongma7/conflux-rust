@@ -6,6 +6,8 @@
    from the headers the public node serves. Covers both spaces.
 2. RPC reads: accounts, storage slots, code, storage roots, sponsors, deposits
    and votes of the core space are read from both nodes and compared.
+3. eSpace RPC reads: the same for balances, nonces, storage slots and code of
+   the eSpace. The node must serve it, see `jsonrpc_http_eth_port`.
 
 The keys come from `sample-keys`; accounts of recent transactions are added.
 Only reads; needs nothing but Python 3 and the two files next to this one.
@@ -31,6 +33,7 @@ BASE32 = "abcdefghjkmnprstuvwxyz0123456789"
 DEPTHS = (120, 1000, 2000, 3500)
 # A proof also needs the state root of a period before, so half as deep.
 PROOF_DEPTHS = (120, 700, 1300, 1800)
+EMPTY = (None, "0x", "0x0", "0x" + "0" * 64, [])
 
 
 class Tee:
@@ -246,8 +249,38 @@ def rpc_tasks(keys, recent):
     return tasks
 
 
-def compare_reads(node, public, tasks, threads, report):
-    latest = [int(node.call("cfx_epochNumber", "latest_state"), 16)]
+def evm_rpc_tasks(keys, recent):
+    """The same for the eSpace, whose block numbers are the epochs."""
+    tasks = {}
+
+    def add(kind, method, *params):
+        tasks.setdefault((method,) + params, kind)
+
+    def account(pool, address):
+        add(pool + " balance", "eth_getBalance", address)
+        add(pool + " nonce", "eth_getTransactionCount", address)
+
+    for pool, space, kind, _, address, slot in keys:
+        if space != "evm":
+            continue
+        if kind == "account":
+            account(pool, address)
+        elif kind == "storage":
+            if len(slot) == 66:
+                add(pool + " storage", "eth_getStorageAt", address, slot)
+        elif kind == "code":
+            add(pool + " code", "eth_getCode", address)
+    for address in recent:
+        account("recent", address)
+        add("recent code", "eth_getCode", address)
+    tasks = [(kind, k[0], k[1:]) for k, kind in tasks.items()]
+    random.Random(1).shuffle(tasks)
+    return tasks
+
+
+def compare_reads(core, node, public, tasks, threads, report):
+    """`core` tells the latest state; `node` and `public` are compared."""
+    latest = [int(core.call("cfx_epochNumber", "latest_state"), 16)]
     counts = collections.defaultdict(collections.Counter)
     lock, done = threading.Lock(), [0]
     queue = collections.deque(enumerate(tasks))
@@ -256,7 +289,7 @@ def compare_reads(node, public, tasks, threads, report):
     def refresh():
         while not finished.wait(20):
             try:
-                latest[0] = int(node.call("cfx_epochNumber",
+                latest[0] = int(core.call("cfx_epochNumber",
                                           "latest_state"), 16)
             except Exception:
                 pass
@@ -276,7 +309,7 @@ def compare_reads(node, public, tasks, threads, report):
             theirs = read(public, method, params, epoch)
             if ours[0] == "value" and theirs[0] == "value":
                 if equal(ours[1], theirs[1]):
-                    empty = ours[1] in (None, "0x", [])
+                    empty = ours[1] in EMPTY
                     return "empty" if empty else "same", None
                 outcome = "DIFF"
             elif ours[0] == "value":
@@ -324,6 +357,7 @@ def compare_reads(node, public, tasks, threads, report):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--node", default="http://127.0.0.1:32539")
+    p.add_argument("--node-evm", default="http://127.0.0.1:8545")
     p.add_argument("--node-p2p", default="127.0.0.1:32323")
     p.add_argument("--node-id", help="default: read from --log")
     p.add_argument("--log", default=os.path.join(
@@ -340,7 +374,7 @@ def main():
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--limit", type=int, default=0,
                    help="only this many keys, for a quick try")
-    p.add_argument("--only", choices=("proofs", "reads"))
+    p.add_argument("--only", choices=("proofs", "reads", "evm-reads"))
     args = p.parse_args()
 
     out_dir = tempfile.mkdtemp(prefix="verify-" + time.strftime("%m%d-%H%M-"),
@@ -353,6 +387,12 @@ def main():
     if genesis != public.call("cfx_getBlockByEpochNumber",
                               "0x0", False)["hash"]:
         raise SystemExit("the two nodes are on different chains")
+    node_evm = Rpc(args.node_evm)
+    if args.only in (None, "evm-reads"):
+        if not evm:
+            raise SystemExit("eSpace reads need --public-evm")
+        if node_evm.call("eth_chainId") != evm.call("eth_chainId"):
+            raise SystemExit("the two eSpace nodes are on different chains")
     keys = [line.split() for line in open(args.keys)]
     if args.limit:
         keys = random.Random(1).sample(keys, min(args.limit, len(keys)))
@@ -362,7 +402,7 @@ def main():
           % (len(core), len(evm_accounts)), flush=True)
 
     ok = True
-    if args.only != "reads":
+    if args.only in (None, "proofs"):
         print("\n== 1. light client proofs", flush=True)
         roots, epochs = state_roots(public, latest, args.period)
         roots_file = os.path.join(out_dir, "roots.txt")
@@ -385,17 +425,23 @@ def main():
         for line in r.stdout:
             print(line, end="", flush=True)
         ok &= r.wait() == 0
-    if args.only != "proofs":
-        print("\n== 2. RPC reads", flush=True)
-        tasks = rpc_tasks(keys, core)
+    for number, name, title, ours, theirs, tasks in (
+            (2, "reads", "RPC reads", node, public, rpc_tasks(keys, core)),
+            (3, "evm-reads", "eSpace RPC reads", node_evm, evm,
+             evm_rpc_tasks(keys, evm_accounts))):
+        if args.only not in (None, name):
+            continue
+        print("\n== %d. %s" % (number, title), flush=True)
         print("%d reads, about %.0f minutes"
               % (len(tasks), len(tasks) / args.qps / 60 if args.qps else 0),
               flush=True)
-        path = os.path.join(out_dir, "reads.txt")
+        path = os.path.join(out_dir, name + ".txt")
         with open(path, "w") as report:
-            total = compare_reads(node, public, tasks, args.threads, report)
+            total = compare_reads(node, ours, theirs, tasks, args.threads,
+                                  report)
         bad = total["DIFF"] + total["node-none"] + total["public-none"]
-        ok &= bad == 0
+        # Nothing compared is no success either.
+        ok &= bad == 0 and total["same"] > 0
         if bad:
             print("details in " + path)
     print("\nRESULT: " + ("PASS" if ok else "NOT CLEAN, see above"), flush=True)
