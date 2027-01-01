@@ -267,7 +267,9 @@ def evm_rpc_tasks(keys, recent):
             account(pool, address)
         elif kind == "storage":
             if len(slot) == 66:
-                add(pool + " storage", "eth_getStorageAt", address, slot)
+                # Some nodes refuse leading zeros.
+                add(pool + " storage", "eth_getStorageAt", address,
+                    hex(int(slot, 16)))
         elif kind == "code":
             add(pool + " code", "eth_getCode", address)
     for address in recent:
